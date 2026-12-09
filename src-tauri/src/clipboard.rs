@@ -141,6 +141,50 @@ pub fn normalize_primary_selection_text(text: &str) -> String {
     result.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Lets the user drag a screen region and returns it as PNG bytes, or `None` if cancelled.
+/// Tries Flameshot, then Spectacle (KDE), then grim + slurp (wlroots compositors).
+pub fn capture_region_png() -> Result<Option<Vec<u8>>, String> {
+    let has = |name: &str| {
+        Command::new("sh")
+            .args(["-c", &format!("command -v {name}")])
+            .output()
+            .is_ok_and(|o| o.status.success())
+    };
+    if has("flameshot") {
+        let output = Command::new("flameshot")
+            .args(["gui", "--raw", "--accept-on-select"])
+            .env("QT_QPA_PLATFORM", "xcb")
+            .output()
+            .map_err(|err| format!("Could not start Flameshot: {err}"))?;
+        return Ok(Some(output.stdout).filter(|png| !png.is_empty()));
+    }
+    let file = std::env::temp_dir().join(format!("waylate-shot-{}.png", std::process::id()));
+    let _ = std::fs::remove_file(&file);
+    if has("spectacle") {
+        Command::new("spectacle")
+            .args(["--background", "--nonotify", "--region", "--output"])
+            .arg(&file)
+            .status()
+            .map_err(|err| format!("Could not start Spectacle: {err}"))?;
+    } else if has("grim") && has("slurp") {
+        let region = Command::new("slurp").output().map_err(|e| e.to_string())?;
+        if !region.status.success() {
+            return Ok(None);
+        }
+        let geometry = String::from_utf8_lossy(&region.stdout).trim().to_owned();
+        Command::new("grim")
+            .args(["-g", &geometry])
+            .arg(&file)
+            .status()
+            .map_err(|err| format!("Could not start grim: {err}"))?;
+    } else {
+        return Err("No screenshot tool found. Install Flameshot, Spectacle or grim + slurp.".into());
+    }
+    let png = std::fs::read(&file).ok().filter(|png| !png.is_empty());
+    let _ = std::fs::remove_file(&file);
+    Ok(png)
+}
+
 pub fn write_clipboard(text: &str) -> Result<(), String> {
     let mut child = Command::new("wl-copy")
         .stdin(Stdio::piped())

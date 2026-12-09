@@ -116,6 +116,7 @@
     openaiEndpoint: string;
     openaiModel: string;
     assistantEnabled: boolean;
+    assistantProvider: string;
     assistantName: string;
     assistantBaseUrl: string;
     assistantModel: string;
@@ -642,6 +643,14 @@
       aiSending: "Asking...",
       aiAnswer: "AI answer",
       aiNotice: "Remote AI services may charge per request and receive the submitted text.",
+      aiBackend: "Provider",
+      aiBackendOpencode: "OpenCode (free models)",
+      aiBackendAgy: "Antigravity CLI (agy)",
+      aiBackendApi: "API key (Google AI Studio, OpenRouter, Ollama…)",
+      aiOpencodeHint: "Runs the official OpenCode CLI in an isolated sandbox: it cannot see your files. Free models are rate-limited, and the text or screenshot is sent to the model provider. Needs opencode and bubblewrap installed.",
+      aiAgyHint: "Runs the official Antigravity CLI (agy -p) with your Google account. Use it only for occasional questions: frequent automated calls can get the account limited. Screenshots are never sent to agy.",
+      aiApiHint: "Any OpenAI-compatible API. For Google AI Studio use https://generativelanguage.googleapis.com/v1beta/openai and your API key.",
+      aiScreenshotHint: "Screenshot translation: bind a shortcut to the command  waylate translate-screenshot",
 
       settings: "Settings",
       history: "History",
@@ -855,6 +864,14 @@
       aiSending: "Ожидание...",
       aiAnswer: "Ответ ИИ",
       aiNotice: "Облачные сервисы могут тарифицировать запросы и получать отправленный текст.",
+      aiBackend: "Провайдер",
+      aiBackendOpencode: "OpenCode (бесплатные модели)",
+      aiBackendAgy: "Antigravity CLI (agy)",
+      aiBackendApi: "API-ключ (Google AI Studio, OpenRouter, Ollama…)",
+      aiOpencodeHint: "Запускает официальный OpenCode CLI в изолированной песочнице: он не видит Ваших файлов. У бесплатных моделей есть лимиты, а текст или скриншот уходит провайдеру модели. Нужны установленные opencode и bubblewrap.",
+      aiAgyHint: "Запускает официальный Antigravity CLI (agy -p) под Вашим Google-аккаунтом. Только для редких вопросов: частые автоматические вызовы могут привести к ограничению аккаунта. Скриншоты в agy не отправляются.",
+      aiApiHint: "Любой OpenAI-совместимый API. Для Google AI Studio укажите https://generativelanguage.googleapis.com/v1beta/openai и свой API-ключ.",
+      aiScreenshotHint: "Перевод скриншота: назначьте горячую клавишу на команду  waylate translate-screenshot",
 
       settings: "Настройки",
       history: "История",
@@ -1068,6 +1085,14 @@
       aiSending: "Čakám...",
       aiAnswer: "Odpoveď AI",
       aiNotice: "Vzdialené AI služby môžu účtovať poplatky a dostanú odoslaný text.",
+      aiBackend: "Poskytovateľ",
+      aiBackendOpencode: "OpenCode (bezplatné modely)",
+      aiBackendAgy: "Antigravity CLI (agy)",
+      aiBackendApi: "API kľúč (Google AI Studio, OpenRouter, Ollama…)",
+      aiOpencodeHint: "Spúšťa oficiálne OpenCode CLI v izolovanom sandboxe: nevidí Vaše súbory. Bezplatné modely majú limity a text alebo snímka sa odošle poskytovateľovi modelu. Vyžaduje nainštalované opencode a bubblewrap.",
+      aiAgyHint: "Spúšťa oficiálne Antigravity CLI (agy -p) s Vaším Google účtom. Len na občasné otázky: časté automatické volania môžu účet obmedziť. Snímky obrazovky sa do agy neposielajú.",
+      aiApiHint: "Ľubovoľné OpenAI-kompatibilné API. Pre Google AI Studio zadajte https://generativelanguage.googleapis.com/v1beta/openai a svoj API kľúč.",
+      aiScreenshotHint: "Preklad snímky obrazovky: priraďte skratku k príkazu  waylate translate-screenshot",
 
       settings: "Nastavenia",
       history: "História",
@@ -1645,6 +1670,18 @@
     }
   }
 
+  function selectAiBackend(event: Event) {
+    if (!config) return;
+    const provider = (event.currentTarget as HTMLSelectElement).value;
+    if (provider === config.assistantProvider) return;
+    config.assistantProvider = provider;
+    // Model ids are provider-specific: start each provider from a sensible default.
+    config.assistantModel = provider === "opencode" ? "opencode/deepseek-v4.1-flash-free" : "";
+    aiModels = [];
+    aiManualModelEntry = provider === "api";
+    aiTestStatus = "";
+  }
+
   function selectAiModel(event: Event) {
     if (!config) return;
     const id = (event.currentTarget as HTMLSelectElement).value;
@@ -1657,7 +1694,7 @@
   }
 
   async function testAiConnection() {
-    if (!config?.assistantEnabled || !config.assistantModel.trim() || aiModelLoading) return;
+    if (!config?.assistantEnabled || (config.assistantProvider === "api" && !config.assistantModel.trim()) || aiModelLoading) return;
     aiModelLoading = true;
     aiTestStatus = "";
     try {
@@ -1689,7 +1726,7 @@
   }
 
   async function askAi() {
-    if (!config?.assistantEnabled || !config.assistantModel.trim()) return;
+    if (!config?.assistantEnabled || (config.assistantProvider === "api" && !config.assistantModel.trim())) return;
     const key = aiContextKey;
     const context = sourceText;
     const question = aiQuestion.trim();
@@ -2627,7 +2664,7 @@
                 <div class="ai-composer-bottom">
                   <span class="muted">{t("aiContextHint")}</span>
                   <button type="button" class="primary"
-                    disabled={Boolean(aiPending[aiContextKey]) || !config.assistantModel.trim() || (!aiQuestion.trim() && (!sourceText.trim() || visibleAiTurns.length > 0))}
+                    disabled={Boolean(aiPending[aiContextKey]) || (config.assistantProvider === "api" && !config.assistantModel.trim()) || (!aiQuestion.trim() && (!sourceText.trim() || visibleAiTurns.length > 0))}
                     on:click={askAi}>
                     {aiPending[aiContextKey] ? t("aiSending") : !aiQuestion.trim() && visibleAiTurns.length === 0 ? t("aiExplain") : t("aiSend")}
                   </button>
@@ -2970,8 +3007,18 @@
             <div class="group-head"><h2>{t("aiTitle")}</h2></div>
             <label class="toggle-row"><input type="checkbox" bind:checked={config.assistantEnabled} /><span>{t("aiEnabled")}</span></label>
             {#if config.assistantEnabled}
+              <label><span>{t("aiBackend")}</span>
+                <select value={config.assistantProvider} on:change={selectAiBackend}>
+                  <option value="opencode">{t("aiBackendOpencode")}</option>
+                  <option value="agy">{t("aiBackendAgy")}</option>
+                  <option value="api">{t("aiBackendApi")}</option>
+                </select>
+              </label>
+              <p class="muted">{t(config.assistantProvider === "opencode" ? "aiOpencodeHint" : config.assistantProvider === "agy" ? "aiAgyHint" : "aiApiHint")}</p>
               <label><span>{t("aiProvider")}</span><input bind:value={config.assistantName} maxlength="100" /></label>
+              {#if config.assistantProvider === "api"}
               <label><span>{t("aiBaseUrl")}</span><input type="url" bind:value={config.assistantBaseUrl} spellcheck="false" on:input={() => { aiModels = []; aiManualModelEntry = true; aiTestStatus = ""; }} /></label>
+              {/if}
               {#if aiModels.length}
                 <label><span>{t("aiChooseModel")}</span>
                   <select class="ai-model-picker" value={aiManualModelEntry ? "__manual__" : config.assistantModel} on:change={selectAiModel}>
@@ -2985,6 +3032,7 @@
               {#if aiManualModelEntry || !aiModels.length}
                 <label><span>{t("aiModel")}</span><input bind:value={config.assistantModel} maxlength="256" spellcheck="false" /></label>
               {/if}
+              {#if config.assistantProvider === "api"}
               <label><span>{t("aiReasoningEffort")}</span>
                 <select bind:value={config.assistantReasoningEffort}>
                   <option value="default">{t("aiReasoningDefault")}</option>
@@ -2997,21 +3045,25 @@
                 </select>
               </label>
               <p class="muted">{t("aiReasoningHint")}</p>
+              {/if}
               <label><span>{t("aiTimeout")}</span><input type="number" min="1" max="300" bind:value={config.assistantTimeoutSecs} /></label>
               <div class="settings-actions">
                 <button type="button" on:click={fetchAiModels} disabled={aiModelLoading}>{t("aiFindModels")}</button>
-                <button type="button" on:click={testAiConnection} disabled={aiModelLoading || !config.assistantModel.trim()}>{t("aiTestModel")}</button>
+                <button type="button" on:click={testAiConnection} disabled={aiModelLoading || (config.assistantProvider === "api" && !config.assistantModel.trim())}>{t("aiTestModel")}</button>
               </div>
               {#if aiTestStatus}<p role="status" class="inline-note">{aiTestStatus}</p>{/if}
+              {#if config.assistantProvider === "api"}
               <label><span>{t("aiKey")}</span><input type="password" bind:value={aiKey} autocomplete="off" /></label>
               {#if snapshot}<small class="field-hint">{keyStateHint(snapshot.hasAiKey)}</small>{/if}
               <div class="settings-actions">
                 <button type="button" on:click={() => saveKey("ai-assistant", aiKey)} disabled={!aiKey.trim()}>{t("aiSaveKey")}</button>
                 <button type="button" on:click={() => clearKey("ai-assistant")}>{t("aiClearKey")}</button>
               </div>
+              {/if}
               <label><span>{t("aiPrompt")}</span><textarea class="prompt-template" rows="4" bind:value={config.assistantSystemPrompt}></textarea></label>
               <button type="button" on:click={resetAiPrompt}>{t("aiResetPrompt")}</button>
               <p class="muted">{t("aiNotice")}</p>
+              <p class="muted">{t("aiScreenshotHint")}</p>
             {/if}
           </div>
           <div class="group">

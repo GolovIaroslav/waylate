@@ -30,6 +30,9 @@ pub struct AppConfig {
     pub openai_endpoint: String,
     pub openai_model: String,
     pub assistant_enabled: bool,
+    /// "opencode" (sandboxed OpenCode CLI, free models), "agy" (official Antigravity CLI)
+    /// or "api" (any OpenAI-compatible HTTP API with an optional key).
+    pub assistant_provider: String,
     pub assistant_name: String,
     pub assistant_base_url: String,
     pub assistant_model: String,
@@ -70,9 +73,10 @@ impl Default for AppConfig {
             openai_endpoint: "http://127.0.0.1:8080/v1/chat/completions".into(),
             openai_model: "local-translation-model".into(),
             assistant_enabled: false,
+            assistant_provider: "opencode".into(),
             assistant_name: String::new(),
             assistant_base_url: "http://127.0.0.1:8080/v1".into(),
-            assistant_model: String::new(),
+            assistant_model: crate::ai_cli::DEFAULT_OPENCODE_MODEL.into(),
             assistant_timeout_secs: 120,
             assistant_reasoning_effort: "default".into(),
             assistant_system_prompt: DEFAULT_ASSISTANT_PROMPT.into(),
@@ -162,7 +166,12 @@ pub fn load(paths: &AppPaths) -> Result<AppConfig, String> {
     };
     let updated_model = migrate_legacy_model_selection(paths, &mut config);
     let updated_prompt = migrate_original_assistant_prompt(&mut config);
-    if updated_model || updated_prompt {
+    // Configs written before providers existed always used the HTTP API path.
+    let updated_provider = !raw.contains("\"assistantProvider\"");
+    if updated_provider {
+        config.assistant_provider = "api".into();
+    }
+    if updated_model || updated_prompt || updated_provider {
         save(paths, &config)?;
     }
     Ok(config)

@@ -116,7 +116,19 @@ turned off; offline dictionary definitions are not currently supported.
 
 Waylate is a compact translation and language-learning companion. It keeps ordinary translation, dictionary explanations, and a private SQLite vocabulary alongside an **optional** AI question interface. **AI is disabled by default**, and it never answers or sends requests automatically.
 
-In **Settings → Ask AI**, enable the assistant and enter an OpenAI-compatible **Base URL** (include the provider's documented API path), a model ID, and optionally an API key:
+In **Settings → Ask AI**, enable the assistant and pick a **Provider**:
+
+- **OpenCode (free models)** — the default. Waylate runs the official [OpenCode](https://opencode.ai) CLI (`opencode run`) with a free model (default `opencode/deepseek-v4.1-flash-free`; **Find models** lists the rest). OpenCode's agent has shell and file tools that cannot be switched off for free models, so Waylate always runs it inside a [bubblewrap](https://github.com/containers/bubblewrap) sandbox with an empty private home and a throwaway work folder: it can reach the network but not your files. Requires `opencode` and `bwrap` on `PATH`. Free models are rate-limited, and the text or screenshot is sent to the model provider.
+- **Antigravity CLI (agy)** — runs the official, unmodified `agy -p` in plan mode with your own Google login. Waylate never reads its credentials and never retries on quota errors. Use it only for occasional questions; it is never used for screenshots, because frequent one-shot requests look like proxy use.
+- **API key** — any OpenAI-compatible HTTP API, configured as below.
+
+### Screenshot translation
+
+Bind a global shortcut to `waylate translate-screenshot`. You drag a screen region (Flameshot, Spectacle or grim + slurp, whichever is installed), the selected AI provider reads its text, and the text opens in Waylate for translation. This needs the assistant enabled with the OpenCode or API-key provider and a vision-capable model.
+
+### API key provider
+
+For the **API key** provider, enter an OpenAI-compatible **Base URL** (include the provider's documented API path), a model ID, and optionally an API key:
 
 - **Local llama.cpp server:** `http://127.0.0.1:8080/v1` with the model ID your server exposes. No API key is needed when the local server does not enforce one. The server must already be running; Waylate does not start it.
 - **Ollama Cloud via local Ollama:** If you have signed in to the Ollama app, use `http://127.0.0.1:11434/v1` and select a supported `:cloud` model. Requests are processed by Ollama Cloud, use your account's usage quota, and require authorization via Ollama; the loopback URL does not make this private local inference. [Official Ollama API documentation](https://docs.ollama.com/api/openai-compatibility).

@@ -1,3 +1,4 @@
+mod ai_cli;
 mod autostart;
 mod assistant;
 mod clipboard;
@@ -291,14 +292,16 @@ async fn translate_text(
 #[tauri::command]
 async fn assistant_models(state: State<'_, AppState>) -> Result<Vec<String>, String> {
     let config = config::load(&state.paths)?;
-    tauri::async_runtime::spawn_blocking(move || assistant::models(&config))
+    let paths = state.paths.clone();
+    tauri::async_runtime::spawn_blocking(move || assistant::models(&config, &paths))
         .await.map_err(|_| "AI worker failed".to_string())?
 }
 
 #[tauri::command]
 async fn assistant_ask(state: State<'_, AppState>, request: assistant::AskRequest) -> Result<assistant::AiAnswer, String> {
     let config = config::load(&state.paths)?;
-    tauri::async_runtime::spawn_blocking(move || assistant::ask(&config, request))
+    let paths = state.paths.clone();
+    tauri::async_runtime::spawn_blocking(move || assistant::ask(&config, &paths, request))
         .await.map_err(|_| "AI worker failed".to_string())?
 }
 
@@ -1357,6 +1360,44 @@ fn raise_via_wm() {
         .output();
 }
 
+static SCREENSHOT_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Lets the user select a screen region, reads its text with the AI provider and opens it
+/// for translation. Runs on its own thread: selection and recognition take seconds.
+fn translate_screenshot(app: &AppHandle) {
+    use std::sync::atomic::Ordering;
+    if SCREENSHOT_BUSY.swap(true, Ordering::SeqCst) {
+        return; // ignore repeated shortcut presses while one capture is running
+    }
+    let result = (|| -> Result<Option<String>, String> {
+        let Some(png) = clipboard::capture_region_png()? else { return Ok(None) };
+        let _ = set_pending(app, PendingRequest {
+            mode: "translate".into(),
+            source_text: String::new(),
+            notice: Some("Reading text from the screenshot…".into()),
+        });
+        let state = app.state::<AppState>();
+        let config = config::load(&state.paths)?;
+        assistant::ocr(&config, &state.paths, &png).map(Some)
+    })();
+    SCREENSHOT_BUSY.store(false, Ordering::SeqCst);
+    let pending = match result {
+        Ok(None) => return, // selection cancelled
+        Ok(Some(text)) if text.trim().is_empty() => PendingRequest {
+            mode: "translate".into(),
+            source_text: String::new(),
+            notice: Some("No readable text was found in the screenshot.".into()),
+        },
+        Ok(Some(text)) => PendingRequest { mode: "translate".into(), source_text: text, notice: None },
+        Err(err) => PendingRequest {
+            mode: "translate".into(),
+            source_text: String::new(),
+            notice: Some(format!("Screenshot text recognition failed: {err}")),
+        },
+    };
+    let _ = set_pending(app, pending);
+}
+
 fn handle_args(app: &AppHandle, args: &[String]) {
     let command = args
         .iter()
@@ -1392,6 +1433,10 @@ fn handle_args(app: &AppHandle, args: &[String]) {
                     notice: None,
                 },
             );
+        }
+        Some("translate-screenshot") => {
+            let app = app.clone();
+            std::thread::spawn(move || translate_screenshot(&app));
         }
         Some("settings") => {
             let _ = set_pending(
