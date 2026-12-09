@@ -3,8 +3,8 @@
 //! * `opencode` — the stock `opencode run` agent (its free models only work with the stock
 //!   agent, so tools cannot be switched off). Because the agent has shell/file tools and the
 //!   text or screenshot it reads is untrusted, it always runs inside a bubblewrap sandbox with
-//!   an empty private home and a throwaway work dir: it can reach the network, but not the
-//!   user's files.
+//!   a fresh empty home and a throwaway work dir per call: it cannot read the user's files,
+//!   but it shares the host network, including services listening on 127.0.0.1.
 //! * `agy` — the official, unmodified Antigravity CLI in print mode (`agy -p`). Waylate never
 //!   touches its credentials and never retries on quota errors. Text only, no screenshots.
 
@@ -95,24 +95,22 @@ fn work_dir(paths: &AppPaths, kind: &str) -> Result<WorkDir, String> {
     Ok(WorkDir(dir))
 }
 
-fn sandbox_home(paths: &AppPaths) -> Result<PathBuf, String> {
-    // Persistent so opencode does not re-download its model catalog on every call; it only
-    // ever contains opencode's own state, never the user's files.
-    let home = paths.data_dir.join("opencode-sandbox");
-    std::fs::create_dir_all(&home).map_err(|e| format!("Could not create sandbox home: {e}"))?;
-    Ok(home)
-}
 
-/// Builds a bubblewrap command that runs `opencode` with an empty private home, a read-only
-/// system and network access only.
-fn sandboxed_opencode(paths: &AppPaths, work: &Path) -> Result<Command, String> {
+/// Builds a bubblewrap command that runs `opencode` with a fresh empty home and a read-only
+/// system. The home lives inside the per-call work dir, so nothing the agent writes (config,
+/// sessions, planted instructions) survives into the next call. Network is shared.
+fn sandboxed_opencode(work: &Path) -> Result<Command, String> {
     let bwrap = find_binary("bwrap").ok_or(
         "OpenCode needs bubblewrap (bwrap) to run safely. Install the `bubblewrap` package.",
     )?;
     let opencode = find_binary("opencode")
         .ok_or("OpenCode is not installed. Install it from https://opencode.ai and try again.")?;
     let home = std::env::var("HOME").map_err(|_| "HOME is not set")?;
-    let sandbox_home = sandbox_home(paths)?;
+    let sandbox_home = work.join("home");
+    let sandbox_work = work.join("work");
+    for dir in [&sandbox_home, &sandbox_work] {
+        std::fs::create_dir_all(dir).map_err(|e| format!("Could not create sandbox dir: {e}"))?;
+    }
     let mut cmd = Command::new(bwrap);
     cmd.args(["--unshare-all", "--share-net", "--die-with-parent", "--new-session"]);
     cmd.args(["--ro-bind", "/usr", "/usr"]);
@@ -129,7 +127,7 @@ fn sandboxed_opencode(paths: &AppPaths, work: &Path) -> Result<Command, String> 
     cmd.args(["--ro-bind", "/etc", "/etc", "--proc", "/proc", "--dev", "/dev"]);
     cmd.args(["--tmpfs", "/tmp", "--tmpfs", "/run"]);
     cmd.arg("--bind").arg(&sandbox_home).arg(&home);
-    cmd.arg("--bind").arg(work).arg("/tmp/waylate");
+    cmd.arg("--bind").arg(&sandbox_work).arg("/tmp/waylate");
     // The binary may live in the user's home (e.g. ~/.opencode/bin), hidden by the new home.
     if opencode.starts_with(&home) {
         cmd.arg("--ro-bind").arg(&opencode).arg(&opencode);
@@ -147,8 +145,8 @@ fn sandboxed_opencode(paths: &AppPaths, work: &Path) -> Result<Command, String> 
 
 pub fn opencode_models(paths: &AppPaths) -> Result<Vec<String>, String> {
     let work = work_dir(paths, "opencode")?;
-    let mut cmd = sandboxed_opencode(paths, &work.0)?;
-    cmd.arg("models");
+    let mut cmd = sandboxed_opencode(&work.0)?;
+    cmd.args(["models", "--standalone"]);
     let (ok, out, err) = run_with_timeout(cmd, Duration::from_secs(60))?;
     if !ok {
         return Err(format!("opencode models failed: {}", first_line(&err)));
@@ -227,10 +225,10 @@ pub fn opencode_ask(
         return Err("Invalid OpenCode model id".into());
     }
     let work = work_dir(paths, "opencode")?;
-    let mut cmd = sandboxed_opencode(paths, &work.0)?;
+    let mut cmd = sandboxed_opencode(&work.0)?;
     cmd.args(["run", "--standalone", "--format", "json", "-m", model]);
     if let Some(bytes) = image_png {
-        std::fs::write(work.0.join("screenshot.png"), bytes)
+        std::fs::write(work.0.join("work/screenshot.png"), bytes)
             .map_err(|e| format!("Could not stage screenshot: {e}"))?;
         cmd.args(["-f", "screenshot.png"]);
     }
@@ -287,13 +285,16 @@ pub fn agy_ask(paths: &AppPaths, model: &str, prompt: &str, timeout: Duration) -
     cmd.arg("-p").arg(format!("{PROMPT_PREFIX}{prompt}"));
     let (ok, out, err) = run_with_timeout(cmd, timeout)?;
     let combined = format!("{out}\n{err}");
-    if let Some(line) = combined.lines().find(|l| l.starts_with("Error:")) {
+    if let Some(line) = combined
+        .lines()
+        .find(|l| l.to_ascii_lowercase().starts_with("error:"))
+    {
         // Quota or auth problems: report once, never retry automatically.
-        return Err(format!("Antigravity: {}", line.trim_start_matches("Error:").trim()));
+        return Err(format!("Antigravity: {}", line[6..].trim()));
     }
     let answer: String = out
         .lines()
-        .filter(|l| !l.starts_with("AGY_ERROR:"))
+        .filter(|l| !l.starts_with("AGY_ERROR:") && !l.to_ascii_lowercase().starts_with("error:"))
         .collect::<Vec<_>>()
         .join("\n")
         .trim()
