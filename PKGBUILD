@@ -1,6 +1,6 @@
 # Maintainer: jar
 pkgname=waylate
-pkgver=0.1.10
+pkgver=0.1.11
 pkgrel=1
 pkgdesc="Compact Wayland translator and language-learning companion with optional AI"
 arch=("x86_64")

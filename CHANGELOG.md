@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.11 (2026-12-09)
+
+- Ask AI gets a **Provider** choice: OpenCode (default, free models such as `opencode/deepseek-v4.1-flash-free`), the official Antigravity CLI (`agy -p`, explanations only), or an OpenAI-compatible API key (Google AI Studio, OpenRouter, Ollama…).
+- OpenCode runs inside a bubblewrap sandbox with a fresh empty home per request, so the agent cannot read your files; it still shares the host network.
+- agy quota and login errors are shown once and never retried automatically.
+- New `waylate translate-screenshot` command: select a screen region (Flameshot, Spectacle or grim + slurp), the AI provider reads its text, and Waylate opens it for translation.
+- Existing configs keep using their API settings; new installs default to OpenCode.
+
 ## 0.1.10 (2026-10-27)
 
 - Restore the previously local-only PDF selection normalization in the shipped app: remove artificial word-per-line and blank-line breaks from Wayland PRIMARY selection.
