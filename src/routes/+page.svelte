@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onDestroy, onMount } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
   import { listen } from "@tauri-apps/api/event";
   import {
@@ -242,6 +242,13 @@
     translatedText: string;
   };
 
+  type DetectedLanguage = {
+    uiCode: string;
+    modelCode: string;
+    label: string;
+    confident: boolean;
+  };
+
   type UiLang = "en" | "ru" | "sk";
 
   let snapshot: Snapshot | null = null;
@@ -268,6 +275,10 @@
   let downloadState: DownloadProgress | null = null;
   let activeHelp: keyof typeof helpTexts | null = null;
   let helpCloseTimer: number | undefined;
+  let translateTimer: number | undefined;
+  let detectTimer: number | undefined;
+  let translateSeq = 0;
+  let detectSeq = 0;
   let uiLang: UiLang = "en";
   let configSaveTimer: number | undefined;
   let configSignature = "";
@@ -330,13 +341,18 @@
   $: networkProviderIds = new Set(["deepl-api", "google-api", "yandex-api"]);
   $: localSelectableModels = selectableModels.filter((m) => !networkProviderIds.has(m.id));
   $: networkSelectableModels = selectableModels.filter((m) => networkProviderIds.has(m.id));
-  // Reactive so the button re-enables the moment translating/testing finishes or a source
-  // becomes available — a plain function call in markup would not track these and could get
-  // stuck disabled until an unrelated re-render (e.g. switching tabs).
   $: canTranslateNow = !translating && !testing && selectableModels.length > 0;
   $: if (config && selectableModels.length && !selectableModels.find((m) => m.id === config?.modelId)) {
     changeModel(selectableModels[0].id);
   }
+  $: uiLang = (config?.uiLanguage === "ru" || config?.uiLanguage === "sk" ? config.uiLanguage : "en") as UiLang;
+  $: t = (key: keyof typeof uiTexts.en) => uiTexts[uiLang][key];
+  $: help = (key: keyof typeof helpTexts) => helpTexts[key][uiLang];
+  $: languageLabel = (code: string) => displayLanguageName(code, languages, uiLang);
+  $: recentSourceLanguages = recentLanguageOptions(languages, recentLangs, true);
+  $: recentTargetLanguages = recentLanguageOptions(languages, recentLangs, false);
+  $: sourceFilterResult = filteredLanguages(languages, sourceLanguageQuery, true, uiLang);
+  $: targetFilterResult = filteredLanguages(languages, targetLanguageQuery, false, uiLang);
   $: aiContextKey = JSON.stringify([
     sourceText.trim(),
     config?.sourceLang ?? "",
@@ -349,7 +365,6 @@
     aiPreviousContextKey = aiContextKey;
     aiQuestion = "";
   }
-  $: uiLang = config?.uiLanguage === "ru" || config?.uiLanguage === "sk" ? config.uiLanguage : "en";
   // Decide which acceleration banner to show on the translate view:
   //   "gpu"        — local translation is actually running on a GPU (success pill)
   //   "cpu-upsell" — running on CPU but NVIDIA GPU exists → offer CUDA speed-up
@@ -407,7 +422,7 @@
   };
 
   const languageSearchAliases: Record<string, string[]> = {
-    auto: ["auto", "detect", "авто", "автоопределение", "automaticky"],
+    auto: ["auto", "detect", "авто", "автоопределение", "определить", "automaticky", "rozpoznať"],
     en: ["english", "английский", "англ", "anglictina", "angličtina"],
     eng_Latn: ["english", "английский", "англ", "anglictina", "angličtina"],
     ru: ["russian", "русский", "рус", "rustina", "ruština"],
@@ -440,60 +455,6 @@
     kor_Hang: ["korean", "корейский", "korejcina", "kórejčina"],
   };
 
-  const fallbackCatalogLanguages: LanguageCode[] = [
-    { uiCode: "auto", label: "Auto detect" },
-    { uiCode: "en", label: "English", nllbCode: "eng_Latn", llmLanguageName: "English" },
-    { uiCode: "ru", label: "Russian", nllbCode: "rus_Cyrl", llmLanguageName: "Russian" },
-    { uiCode: "sk", label: "Slovak", nllbCode: "slk_Latn", llmLanguageName: "Slovak" },
-    { uiCode: "de", label: "German", nllbCode: "deu_Latn", llmLanguageName: "German" },
-  ];
-
-  const fallbackCatalog: ModelCatalogEntry[] = [
-    {
-      id: "nllb-200-distilled-600m-onnx",
-      name: "NLLB-200 (600M)",
-      engine: "onnx-encoder-decoder",
-      audience: "beginner",
-      license: "CC-BY-NC-4.0",
-      licenseUrl: "https://creativecommons.org/licenses/by-nc/4.0/",
-      homepage: "https://huggingface.co/facebook/nllb-200-distilled-600M",
-      description: "Recommended first local model. Fast, multilingual, and runs natively on CPU.",
-      languages: fallbackCatalogLanguages,
-      files: [],
-      promptStyle: undefined,
-      promptTemplate: undefined,
-      estimatedDownloadBytes: 600 * 1024 * 1024,
-      estimatedDiskBytes: 1200 * 1024 * 1024,
-      minRamBytes: 2 * 1024 * 1024 * 1024,
-      downloadable: false,
-    },
-    {
-      id: "tencent-hy-mt2-1.8b-gguf",
-      name: "Tencent Hy-MT2 1.8B",
-      engine: "managed-llama-cpp",
-      audience: "beginner",
-      license: "Apache 2.0",
-      licenseUrl: "https://huggingface.co/tencent/Hy-MT2-1.8B-1.25Bit-GGUF",
-      homepage: "https://huggingface.co/tencent/Hy-MT2-1.8B-1.25Bit-GGUF",
-      description: "Compact multilingual GGUF model with high quality for its size.",
-      languages: fallbackCatalogLanguages,
-      files: [],
-      promptStyle: "chat",
-      promptTemplate: undefined,
-      estimatedDownloadBytes: 440 * 1024 * 1024,
-      estimatedDiskBytes: 440 * 1024 * 1024,
-      minRamBytes: undefined,
-      downloadable: true,
-    },
-  ];
-
-  const builtInCatalogOrder = [
-    "nllb-200-distilled-600m-onnx",
-    "tencent-hy-mt2-1.8b-gguf",
-    "translategemma-4b-gguf",
-    "milmmt-46-1b-gguf",
-  ] as const;
-
   const helpTexts = {
     openaiEndpoint: {
       en: "For custom setups only.",
@@ -517,37 +478,37 @@
     },
     customBackendMode: {
       en: "External OpenAI-compatible uses your own server. Managed GGUF starts a hidden llama-server process for a local GGUF file.",
-      ru: "Внешний OpenAI-compatible использует Ваш готовый сервер. Managed GGUF сам запускает скрытый llama-server для локального GGUF-файла.",
-      sk: "External OpenAI-compatible používa Váš vlastný server. Managed GGUF spustí skrytý llama-server pre lokálny GGUF súbor.",
+      ru: "Внешний OpenAI-совместимый сервер подключается к уже запущенному серверу. Встроенный GGUF сам запускает локальный llama-server для файла GGUF.",
+      sk: "Externý OpenAI-kompatibilný server používa váš vlastný server. Spravovaný GGUF sám spustí lokálny llama-server pre GGUF súbor.",
     },
     customModelPath: {
       en: "Path to a local GGUF file when Managed GGUF mode is selected.",
-      ru: "Путь к локальному GGUF файлу, если выбран режим Managed GGUF.",
-      sk: "Cesta k lokálnemu GGUF súboru pri režime Managed GGUF.",
+      ru: "Путь к локальному GGUF-файлу в режиме встроенного GGUF.",
+      sk: "Cesta k lokálnemu GGUF súboru v režime spravovaného GGUF.",
     },
     localLlamaServerPath: {
       en: "Optional path to a custom llama-server binary. Leave empty to use `llama-server` from PATH.",
-      ru: "Необязательный путь к своему `llama-server`. Если пусто, используется `llama-server` из PATH.",
-      sk: "Voliteľná cesta k vlastnému `llama-server`. Ak je prázdne, použije sa `llama-server` z PATH.",
+      ru: "Необязательный путь к своему исполняемому файлу llama-server. Если пусто, используется llama-server из PATH.",
+      sk: "Voliteľná cesta k vlastnému llama-server. Ak je prázdne, použije sa llama-server z PATH.",
     },
     localPromptStyle: {
       en: "Chat fits instruct models. Completion fits raw text continuation models.",
-      ru: "Chat подходит instruct-моделям. Completion подходит моделям с продолжением текста.",
-      sk: "Chat sa hodí pre instruct modely. Completion pre modely s pokračovaním textu.",
+      ru: "Режим диалога подходит для instruct-моделей. Режим дополнения — для моделей продолжения текста.",
+      sk: "Štýl chatu je pre instruct modely. Štýl dopĺňania pre modely pokračovania textu.",
     },
     localPromptTemplate: {
       en: "Available placeholders: {source}, {target}, {text}.",
-      ru: "Доступные placeholders: {source}, {target}, {text}.",
-      sk: "Dostupné placeholders: {source}, {target}, {text}.",
+      ru: "Доступные подстановки: {source}, {target}, {text}.",
+      sk: "Dostupné zástupné symboly: {source}, {target}, {text}.",
     },
     localContextSize: {
       en: "Context window passed to llama-server for managed GGUF mode.",
-      ru: "Размер контекста, который Waylate передаёт в llama-server для Managed GGUF.",
-      sk: "Veľkosť kontextu, ktorú Waylate odovzdá llama-serveru v režime Managed GGUF.",
+      ru: "Размер контекста, передаваемый в llama-server в режиме встроенного GGUF.",
+      sk: "Veľkosť kontextu odovzdaná do llama-servera v režime spravovaného GGUF.",
     },
     history: {
       en: "When enabled, translations are stored locally in SQLite. Nothing is uploaded because of history.",
-      ru: "Если включено, переводы сохраняются локально в SQLite. Из-за истории ничего не отправляется в сеть.",
+      ru: "Если включено, переводы сохраняются локально в SQLite. История никуда не отправляется.",
       sk: "Ak je zapnuté, preklady sa ukladajú lokálne do SQLite. História nič neodosiela do siete.",
     },
     dictionary: {
@@ -562,43 +523,43 @@
     },
     networkApis: {
       en: "Allows cloud providers. Keep this off if you only want local translation.",
-      ru: "Разрешает облачные провайдеры. Оставьте выключенным, если Вам нужен только локальный перевод.",
-      sk: "Povolí cloudových providerov. Nechaj vypnuté, ak chceš iba lokálny preklad.",
+      ru: "Разрешает облачные провайдеры. Оставьте выключенным для работы только с локальным переводом.",
+      sk: "Povolí cloudových poskytovateľov. Nechajte vypnuté, ak chcete iba lokálny preklad.",
     },
     deeplKey: {
       en: "DeepL Free/Pro API key. Text is sent to DeepL only when the DeepL profile is selected and network providers are enabled.",
       ru: "API-ключ DeepL Free/Pro. Текст отправляется в DeepL только когда выбран профиль DeepL и включены сетевые провайдеры.",
-      sk: "API kľúč DeepL Free/Pro. Text sa odošle do DeepL iba keď je vybraný DeepL profil a sieťoví provideri sú povolení.",
+      sk: "API kľúč DeepL Free/Pro. Text sa odošle do DeepL iba keď je vybraný DeepL profil a sieťoví poskytovatelia sú povolení.",
     },
     googleKey: {
       en: "Google Cloud Translation API key. The user owns the Cloud project and quota.",
-      ru: "API-ключ Google Cloud Translation. Пользователь сам владеет Cloud-проектом и квотой.",
-      sk: "API kľúč Google Cloud Translation. Používateľ vlastní Cloud projekt a kvótu.",
+      ru: "API-ключ Google Cloud Translation для собственного проекта и квоты.",
+      sk: "API kľúč Google Cloud Translation pre vlastný projekt a kvótu.",
     },
     yandexKey: {
       en: "Yandex Cloud Translate API key. You also need a Folder ID below.",
-      ru: "API-ключ Yandex Cloud Translate. Ещё нужен Folder ID ниже.",
-      sk: "API kľúč Yandex Cloud Translate. Nižšie treba zadať aj Folder ID.",
+      ru: "API-ключ Yandex Cloud Translate. Также потребуется идентификатор каталога ниже.",
+      sk: "API kľúč Yandex Cloud Translate. Nižšie treba zadať aj ID priečinka.",
     },
     yandexFolderId: {
       en: "ID of your Yandex Cloud folder.",
-      ru: "ID Вашей папки в Yandex Cloud.",
-      sk: "ID Vášho priečinka v Yandex Cloud.",
+      ru: "Идентификатор каталога в Yandex Cloud.",
+      sk: "ID priečinka v Yandex Cloud.",
     },
     localBearer: {
       en: "Only needed for a custom local setup.",
-      ru: "Нужно только для ручной локальной настройки.",
-      sk: "Treba len pre ručné lokálne nastavenie.",
+      ru: "Нужно только при авторизации на своём сервере.",
+      sk: "Potrebné iba pre vlastný lokálny server s autorizáciou.",
     },
     uiLanguage: {
       en: "Changes the visible interface language immediately and saves it automatically.",
       ru: "Меняет язык интерфейса сразу. Изменение сохраняется автоматически.",
-      sk: "Okamžite zmení jazyk rozhrania. Ulož nastavenia, aby zostal aj po reštarte.",
+      sk: "Okamžite zmení jazyk rozhrania a automaticky ho uloží.",
     },
     theme: {
       en: "Switches the interface between light and dark mode and saves it automatically.",
       ru: "Переключает интерфейс между светлой и тёмной темой. Изменение сохраняется автоматически.",
-      sk: "Prepína rozhranie medzi svetlým a tmavým režimom. Ulož nastavenia, aby zostal aj po reštarte.",
+      sk: "Prepína rozhranie medzi svetlým a tmavým režimom a zmenu automaticky uloží.",
     },
   } as const;
 
@@ -657,11 +618,19 @@
       model: "Model",
       from: "From",
       to: "To",
+      autoDetect: "Auto detect",
+      viewsLabel: "Views",
+      translationOptionsLabel: "Translation options",
+      zoomLabel: "Interface zoom",
+      zoomOut: "Zoom out",
+      zoomReset: "Reset zoom",
+      zoomIn: "Zoom in",
+      moreLanguagesHint: "Type to search all {count} languages…",
       swapLanguages: "Swap languages",
       searchLanguage: "Search language",
       source: "Text",
       translation: "Translation",
-      sourcePlaceholder: "Paste text to translate",
+      sourcePlaceholder: "Type or paste text to translate",
       translationPlaceholder: "Translation",
       readSelection: "Use selected text",
       pasteClipboard: "Paste from clipboard",
@@ -674,18 +643,17 @@
       loadingModel: "Loading model...",
       ready: "Ready",
       comingSoon: "Coming soon",
-      setupNeeded: "Setup needed",
-      onboardingTitle: "Local setup",
-      onboardingText: "Download a local model once. After that, translation works offline.",
       download: "Download",
       downloading: "Downloading",
+      startingDownload: "Starting download",
+      verifyingDownload: "Verifying",
       cancel: "Cancel",
       retry: "Retry",
-      testBackend: "Test translation",
-      modelPath: "Model path",
-      tokenizer: "Tokenizer",
-      python: "Python",
       device: "Device",
+      onnxDeviceLabel: "ONNX device",
+      ggufDeviceLabel: "GGUF device",
+      graphicsCardLabel: "Graphics card",
+      modelNotLoadedYet: "Model not loaded yet",
       modelMemory: "Model memory",
       balanced: "Balanced",
       fast: "Fast",
@@ -693,11 +661,14 @@
       idleTimeout: "Idle timeout",
       minutesShort: "min",
       advancedLocalBackend: "Advanced",
+      customLocalHint: "Start any local OpenAI-compatible server (Ollama, llama-server, LM Studio, etc.) and enter its address below. Example: ollama serve → http://localhost:11434/v1/chat/completions",
       customBackendMode: "Custom mode",
       externalOpenAi: "External OpenAI-compatible",
       managedGguf: "Managed GGUF",
       openaiEndpoint: "Custom endpoint",
       modelName: "Model name",
+      placeholderLocalModel: "local-translation-model",
+      placeholderFolderId: "Folder ID",
       customModelPath: "GGUF model path",
       llamaServerPath: "llama-server path",
       promptStyle: "Prompt style",
@@ -741,9 +712,6 @@
       localBearer: "Local bearer token",
       storedSecret: "Enter a new key",
       optionalLocalServer: "Optional",
-      system: "System",
-      config: "Config",
-      models: "Models",
       localHistory: "Local history",
       clear: "Clear",
       historyDisabled: "History is disabled. Enable it in Settings if you want local SQLite history.",
@@ -759,14 +727,9 @@
       translationReady: "Translation is ready.",
       downloaded: "Ready",
       localRuntimeUnavailable: "The local translator did not respond. Waylate restarted it. Please try again.",
-      quantization: "Version",
       size: "Size",
       languages: "Languages",
-      modelManager: "Model manager",
-      runtime: "Runtime",
       diagnostics: "Diagnostics",
-      activeRuntime: "Active runtime",
-      none: "None",
       noModelsInstalled: "No translation model is ready yet. Download one in Settings.",
       localModelReadyHint: "This model is ready to translate.",
       localModelMissingHint: "This model is not installed - Download it in Settings.",
@@ -780,6 +743,8 @@
       savedInSystem: "Saved in the system",
       enterNewKey: "Enter a new key",
       clearField: "Clear field",
+      deleteKey: "Remove saved key",
+      deleteEntry: "Delete entry",
       partialDownload: "Download again",
       reinstall: "Reinstall",
       deleteModel: "Delete",
@@ -793,11 +758,11 @@
       accelOnGpu: "Translating on your graphics card — nice and fast.",
       accelOnCpuTitle: "Translating on your processor",
       accelOnCpuBody: "It works fine, just a little slower.",
-      accelOnCpuBodyGpu: "You have a {gpu} — translation can run faster on it.",
+      accelOnCpuBodyGpu: "Detected {gpu} — translation can run faster on it.",
       accelLearnMore: "Tell me more",
       accelClose: "Got it",
       accelInfoTitle: "Making translation faster",
-      accelInfoBody: "Right now translation always uses your processor. That is reliable and works on every computer — it is just a bit slower.",
+      accelInfoBody: "Right now translation uses your processor. That is reliable and works on every computer — just a bit slower.",
       accelInfoBodyGpu: "Your computer has a graphics card ({gpu}). Graphics cards can translate much faster.",
       accelInfoSoon: "A one-click \"Speed it up\" button is on the way in a future update. It will download and switch everything on for you automatically. For now you do not need to do anything — translation keeps working.",
       accelInfoSize: "This is a one-time download of about 4 GB (the graphics runtime plus a faster model). Make sure you are on Wi-Fi. The app will restart by itself when it is ready.",
@@ -812,7 +777,6 @@
       accelDisable: "Switch back to processor",
       accelStalledTitle: "GPU is on, but translation is still using the processor",
       accelStalledBody: "The graphics runtime could not load, so Waylate fell back to the processor.",
-      accelAmdNotAvailable: "GPU acceleration for AMD is not available yet.",
       runningSummaryCpu: "Currently running on: processor",
       runningSummaryGpu: "Currently running on: {gpu}",
       accelReadyRestart: "Graphics acceleration is ready. Restart Waylate to switch to the GPU.",
@@ -868,21 +832,29 @@
       aiBackendOpencode: "OpenCode (бесплатные модели)",
       aiBackendAgy: "Antigravity CLI (agy)",
       aiBackendApi: "API-ключ (Google AI Studio, OpenRouter, Ollama…)",
-      aiOpencodeHint: "Запускает официальный OpenCode CLI в песочнице: он не видит Ваших файлов, но имеет доступ к сети, включая локальные сервисы на этом компьютере. У бесплатных моделей есть лимиты, а текст или скриншот уходит провайдеру модели. Нужны установленные opencode и bubblewrap.",
-      aiAgyHint: "Запускает официальный Antigravity CLI (agy -p) под Вашим Google-аккаунтом. Только для редких вопросов: частые автоматические вызовы могут привести к ограничению аккаунта. Скриншоты в agy не отправляются.",
-      aiApiHint: "Любой OpenAI-совместимый API. Для Google AI Studio укажите https://generativelanguage.googleapis.com/v1beta/openai и свой API-ключ.",
-      aiScreenshotHint: "Перевод скриншота: назначьте горячую клавишу на команду  waylate translate-screenshot",
+      aiOpencodeHint: "Запускает официальный OpenCode CLI в песочнице: он не видит файлы на диске, но имеет доступ к сети, включая локальные сервисы на этом компьютере. У бесплатных моделей есть лимиты, а текст или скриншот отправляется провайдеру. Нужны установленные opencode и bubblewrap.",
+      aiAgyHint: "Запускает официальный Antigravity CLI (agy -p) через Google-аккаунт. Подходит только для редких вопросов: частые автоматические вызовы могут привести к ограничению аккаунта. Скриншоты в agy не отправляются.",
+      aiApiHint: "Любой OpenAI-совместимый API. Для Google AI Studio укажите https://generativelanguage.googleapis.com/v1beta/openai и API-ключ.",
+      aiScreenshotHint: "Перевод скриншота: назначьте горячую клавишу на команду waylate translate-screenshot",
 
       settings: "Настройки",
       history: "История",
       model: "Модель",
       from: "С",
       to: "На",
+      autoDetect: "Определить язык",
+      viewsLabel: "Разделы",
+      translationOptionsLabel: "Параметры перевода",
+      zoomLabel: "Масштаб интерфейса",
+      zoomOut: "Уменьшить масштаб",
+      zoomReset: "Сбросить масштаб",
+      zoomIn: "Увеличить масштаб",
+      moreLanguagesHint: "Введите название, чтобы найти среди всех {count} языков…",
       swapLanguages: "Поменять языки",
       searchLanguage: "Поиск языка",
       source: "Текст",
       translation: "Перевод",
-      sourcePlaceholder: "Вставьте текст для перевода",
+      sourcePlaceholder: "Введите или вставьте текст для перевода",
       translationPlaceholder: "Перевод",
       readSelection: "Взять выделенный текст",
       pasteClipboard: "Вставить из буфера",
@@ -891,22 +863,21 @@
       defaultModelHint: "Загружается автоматически при запуске Waylate. Выберите API-провайдера (DeepL, Google, Yandex), чтобы не грузить локальную нейросеть и экономить ОЗУ.",
       localModel: "Локальная модель",
       runtimeLoaded: "Загружена",
-      runtimeCold: "Еще не загружена",
+      runtimeCold: "Ещё не загружена",
       loadingModel: "Загрузка модели...",
       ready: "Готово",
       comingSoon: "Скоро",
-      setupNeeded: "Нужна настройка",
-      onboardingTitle: "Локальная настройка",
-      onboardingText: "Скачайте локальную модель один раз. После этого перевод будет работать офлайн.",
       download: "Скачать",
       downloading: "Скачивается",
+      startingDownload: "Запуск загрузки",
+      verifyingDownload: "Проверка",
       cancel: "Отмена",
       retry: "Повторить",
-      testBackend: "Проверить перевод",
-      modelPath: "Путь модели",
-      tokenizer: "Токенизатор",
-      python: "Python",
       device: "Устройство",
+      onnxDeviceLabel: "Устройство ONNX",
+      ggufDeviceLabel: "Устройство GGUF",
+      graphicsCardLabel: "Видеокарта",
+      modelNotLoadedYet: "Модель ещё не загружена",
       modelMemory: "Память модели",
       balanced: "Стандартно",
       fast: "Быстрый старт",
@@ -914,18 +885,21 @@
       idleTimeout: "Тайм-аут",
       minutesShort: "мин",
       advancedLocalBackend: "Дополнительно",
+      customLocalHint: "Запустите любой локальный OpenAI-совместимый сервер (Ollama, llama-server, LM Studio и др.) и укажите его адрес ниже. Пример: ollama serve → http://localhost:11434/v1/chat/completions",
       customBackendMode: "Режим подключения",
-      externalOpenAi: "Внешний OpenAI-compatible",
-      managedGguf: "Managed GGUF",
-      openaiEndpoint: "Свой endpoint",
+      externalOpenAi: "Внешний OpenAI-совместимый",
+      managedGguf: "Встроенный GGUF",
+      openaiEndpoint: "Свой адрес сервера",
       modelName: "Имя модели",
-      customModelPath: "Путь к GGUF модели",
+      placeholderLocalModel: "имя-локальной-модели",
+      placeholderFolderId: "ID каталога",
+      customModelPath: "Путь к GGUF-модели",
       llamaServerPath: "Путь к llama-server",
-      promptStyle: "Стиль prompt",
-      promptTemplate: "Шаблон prompt",
+      promptStyle: "Стиль запроса",
+      promptTemplate: "Шаблон запроса",
       contextSize: "Размер контекста",
-      chatStyle: "Chat",
-      completionStyle: "Completion",
+      chatStyle: "Диалог (Chat)",
+      completionStyle: "Дополнение (Completion)",
       privacyApis: "Приватность и API",
       interfaceLanguage: "Язык интерфейса",
       theme: "Тема",
@@ -939,7 +913,7 @@
       wordSeen: "Запросов в словаре: {count}",
       saveWord: "Добавить в словарь",
       removeSavedWord: "Удалить из словаря",
-      dictionaryLoading: "Ищу значения…",
+      dictionaryLoading: "Поиск значений…",
       dictionaryUnavailable: "Словарь недоступен",
       dictionaryEmpty: "Определения для этого слова не найдены.",
       wordSavingError: "Не удалось сохранить слово",
@@ -951,20 +925,17 @@
       vocabExported: "Сохранено в",
       autostart: "Запускать Waylate в фоне",
       networkApis: "Разрешить сетевые API-провайдеры",
-      apiKeysNote: "Для DeepL, Google и Yandex нужен Ваш ключ.",
+      apiKeysNote: "Для DeepL, Google и Yandex нужен собственный ключ.",
       apiKeysActivationNote: "Сохраните ключ и включите сетевой доступ ниже — провайдер появится в выборе модели.",
       localModelsGroup: "Локальные модели",
       onlineProvidersGroup: "Онлайн (по API-ключу)",
-      deeplKey: "DeepL API key",
-      googleKey: "Google API key",
-      yandexKey: "Yandex API key",
-      yandexFolderId: "Yandex Folder ID",
-      localBearer: "Local bearer token",
+      deeplKey: "API-ключ DeepL",
+      googleKey: "API-ключ Google",
+      yandexKey: "API-ключ Yandex",
+      yandexFolderId: "ID каталога Yandex",
+      localBearer: "Токен локального сервера",
       storedSecret: "Введите новый ключ",
       optionalLocalServer: "Необязательно",
-      system: "Система",
-      config: "Конфиг",
-      models: "Модели",
       localHistory: "Локальная история",
       clear: "Очистить",
       historyDisabled: "История выключена. Включите её в настройках, если нужна локальная SQLite-история.",
@@ -979,15 +950,10 @@
       backendOk: "Перевод работает.",
       translationReady: "Перевод готов.",
       downloaded: "Готово",
-      localRuntimeUnavailable: "Локальный переводчик не ответил. Waylate перезапустил его. Пожалуйста, попробуйте ещё раз.",
-      quantization: "Версия",
+      localRuntimeUnavailable: "Локальный переводчик не ответил. Waylate перезапустил его. Попробуйте ещё раз.",
       size: "Размер",
       languages: "Языки",
-      modelManager: "Менеджер моделей",
-      runtime: "Runtime",
       diagnostics: "Диагностика",
-      activeRuntime: "Активный runtime",
-      none: "Нет",
       noModelsInstalled: "Пока нет готовых моделей для перевода. Скачайте модель в настройках.",
       localModelReadyHint: "Эта модель готова к переводу.",
       localModelMissingHint: "Эта модель не установлена. Скачайте её в настройках.",
@@ -1001,6 +967,8 @@
       savedInSystem: "Сохранён в системе",
       enterNewKey: "Введите новый ключ",
       clearField: "Очистить поле",
+      deleteKey: "Удалить сохранённый ключ",
+      deleteEntry: "Удалить запись",
       partialDownload: "Скачать заново",
       reinstall: "Переустановить",
       deleteModel: "Удалить",
@@ -1008,41 +976,40 @@
       openConfigFolder: "Открыть папку настроек",
       openLogsFolder: "Открыть папку логов",
       sampleTranslation: "Пробный перевод",
-      recentLog: "Последний лог runtime",
-      noRuntimeLog: "Логов пока нет.",
+      recentLog: "Последний журнал",
+      noRuntimeLog: "Записей в журнале пока нет.",
       modelRamWarning: "Эта модель может быть слишком тяжёлой для этого ПК.",
-      accelOnGpu: "Перевод работает на видеокарте — это быстро.",
+      accelOnGpu: "Перевод работает на видеокарте — быстро.",
       accelOnCpuTitle: "Перевод работает на процессоре",
-      accelOnCpuBody: "Всё работает, просто чуть медленнее.",
-      accelOnCpuBodyGpu: "У тебя есть {gpu} — на ней перевод может стать быстрее.",
+      accelOnCpuBody: "Всё работает стабильно, просто чуть медленнее.",
+      accelOnCpuBodyGpu: "Обнаружена {gpu} — на ней перевод может работать быстрее.",
       accelLearnMore: "Подробнее",
       accelClose: "Понятно",
-      accelInfoTitle: "Как ускорить перевод",
-      accelInfoBody: "Сейчас перевод всегда работает на процессоре. Это надёжно и работает на любом компьютере — просто чуть медленнее.",
-      accelInfoBodyGpu: "У твоего компьютера есть видеокарта ({gpu}). Видеокарты умеют переводить намного быстрее.",
-      accelInfoSoon: "Кнопка «Ускорить» в одно нажатие скоро появится в обновлении. Она сама всё скачает и включит. Пока делать ничего не нужно — перевод и так работает.",
-      accelInfoSize: "Это разовая загрузка примерно на 4 ГБ (графический рантайм и более быстрая модель). Лучше быть на Wi-Fi. Когда всё будет готово, приложение перезапустится само.",
+      accelInfoTitle: "Ускорение перевода",
+      accelInfoBody: "Сейчас перевод работает на процессоре. Это надёжно и работает на любом компьютере, но чуть медленнее.",
+      accelInfoBodyGpu: "На компьютере обнаружена видеокарта ({gpu}). На видеокарте перевод выполняется значительно быстрее.",
+      accelInfoSoon: "Кнопка быстрого ускорения в одно нажатие появится в следующем обновлении. Пока делать ничего не нужно — перевод и так работает.",
+      accelInfoSize: "Это разовая загрузка примерно на 4 ГБ (графический рантайм и более быстрая модель). Лучше использовать Wi-Fi. После завершения потребуется перезапуск.",
       accelVulkanInfoSize: "Скачает ~31 МБ Vulkan-рантайма. Если GGUF-модели ещё нет — также скачает Hy-MT2 1.8B (~1,1 ГБ). Перезапуск не нужен.",
-      accelVulkanWorking: "Настраиваю Vulkan на видеокарте…",
+      accelVulkanWorking: "Настройка Vulkan на видеокарте…",
       accelInfoAction: "Ускорить",
       accelCancel: "Не сейчас",
-      accelWorking: "Настраиваю видеокарту…",
+      accelWorking: "Настройка видеокарты…",
       accelNoCancel: "Эту загрузку нельзя отменить — дождитесь завершения.",
       accelErrorTitle: "Не получилось включить",
       accelRetry: "Попробовать снова",
       accelDisable: "Вернуться на процессор",
       accelStalledTitle: "Видеокарта включена, но перевод всё ещё на процессоре",
-      accelStalledBody: "Графический runtime не загрузился, поэтому Waylate вернулся на процессор.",
-      accelAmdNotAvailable: "Ускорение для AMD пока недоступно.",
+      accelStalledBody: "Не удалось загрузить библиотеки видеокарты, поэтому используется процессор.",
       runningSummaryCpu: "Сейчас работает на: процессоре",
       runningSummaryGpu: "Сейчас работает на: {gpu}",
-      accelReadyRestart: "Ускорение готово. Перезапустите Waylate, чтобы включить видеокарту.",
+      accelReadyRestart: "Ускорение готово. Перезапустите Waylate для переключения на видеокарту.",
       accelRestartNow: "Перезапустить",
       keySave: "Сохранить",
       modelsUnloaded: "Модели выгружены из памяти.",
       unloadModel: "Выгрузить модель из памяти",
       recentLanguages: "Недавние",
-      apiKeysStorageNote: "Ключи хранятся только в системном хранилище паролей на этом компьютере — не в файлах приложения и не в сети.",
+      apiKeysStorageNote: "Ключи хранятся только в системной связке ключей на этом компьютере — не в файлах приложения и не в сети.",
       footerToggle: "Показать/скрыть детали",
     },
     sk: {
@@ -1089,21 +1056,29 @@
       aiBackendOpencode: "OpenCode (bezplatné modely)",
       aiBackendAgy: "Antigravity CLI (agy)",
       aiBackendApi: "API kľúč (Google AI Studio, OpenRouter, Ollama…)",
-      aiOpencodeHint: "Spúšťa oficiálne OpenCode CLI v sandboxe: nevidí Vaše súbory, ale má prístup k sieti vrátane lokálnych služieb na tomto počítači. Bezplatné modely majú limity a text alebo snímka sa odošle poskytovateľovi modelu. Vyžaduje nainštalované opencode a bubblewrap.",
-      aiAgyHint: "Spúšťa oficiálne Antigravity CLI (agy -p) s Vaším Google účtom. Len na občasné otázky: časté automatické volania môžu účet obmedziť. Snímky obrazovky sa do agy neposielajú.",
+      aiOpencodeHint: "Spúšťa oficiálne OpenCode CLI v sandboxe: nevidí vaše súbory, ale má prístup k sieti vrátane lokálnych služieb na tomto počítači. Bezplatné modely majú limity a text alebo snímka sa odošle poskytovateľovi modelu. Vyžaduje nainštalované opencode a bubblewrap.",
+      aiAgyHint: "Spúšťa oficiálne Antigravity CLI (agy -p) s vaším Google účtom. Len na občasné otázky: časté automatické volania môžu účet obmedziť. Snímky obrazovky sa do agy neposielajú.",
       aiApiHint: "Ľubovoľné OpenAI-kompatibilné API. Pre Google AI Studio zadajte https://generativelanguage.googleapis.com/v1beta/openai a svoj API kľúč.",
-      aiScreenshotHint: "Preklad snímky obrazovky: priraďte skratku k príkazu  waylate translate-screenshot",
+      aiScreenshotHint: "Preklad snímky obrazovky: priraďte skratku k príkazu waylate translate-screenshot",
 
       settings: "Nastavenia",
       history: "História",
       model: "Model",
       from: "Z",
       to: "Do",
+      autoDetect: "Rozpoznať jazyk",
+      viewsLabel: "Zobrazenia",
+      translationOptionsLabel: "Možnosti prekladu",
+      zoomLabel: "Priblíženie rozhrania",
+      zoomOut: "Zmenšiť",
+      zoomReset: "Obnoviť priblíženie",
+      zoomIn: "Zväčšiť",
+      moreLanguagesHint: "Píšte pre hľadanie zo všetkých {count} jazykov…",
       swapLanguages: "Vymeniť jazyky",
       searchLanguage: "Hľadať jazyk",
       source: "Text",
       translation: "Preklad",
-      sourcePlaceholder: "Vlož text na preklad",
+      sourcePlaceholder: "Napíšte alebo vložte text na preklad",
       translationPlaceholder: "Preklad",
       readSelection: "Použiť vybraný text",
       pasteClipboard: "Vložiť zo schránky",
@@ -1111,42 +1086,44 @@
       defaultModel: "Predvolený model",
       defaultModelHint: "Automaticky sa načíta pri spustení Waylate. Vyberte API poskytovateľa (DeepL, Google, Yandex), aby sa nenačítala lokálna neurónová sieť a ušetrila sa RAM.",
       localModel: "Lokálny model",
-      runtimeLoaded: "Nahraté",
+      runtimeLoaded: "Nahratý",
       runtimeCold: "Ešte nie je nahratý",
       loadingModel: "Načítava sa model...",
       ready: "Pripravené",
       comingSoon: "Už čoskoro",
-      setupNeeded: "Treba nastaviť",
-      onboardingTitle: "Lokálne nastavenie",
-      onboardingText: "Stiahnite lokálny model raz. Potom bude preklad fungovať offline.",
       download: "Stiahnuť",
       downloading: "Sťahuje sa",
+      startingDownload: "Spúšťa sa sťahovanie",
+      verifyingDownload: "Overuje sa",
       cancel: "Zrušiť",
       retry: "Skúsiť znova",
-      testBackend: "Otestovať preklad",
-      modelPath: "Cesta modelu",
-      tokenizer: "Tokenizer",
-      python: "Python",
       device: "Zariadenie",
+      onnxDeviceLabel: "Zariadenie ONNX",
+      ggufDeviceLabel: "Zariadenie GGUF",
+      graphicsCardLabel: "Grafická karta",
+      modelNotLoadedYet: "Model ešte nie je načítaný",
       modelMemory: "Pamäť modelu",
-      balanced: "Balanced",
-      fast: "Fast",
-      memorySaver: "Memory saver",
-      idleTimeout: "Timeout",
+      balanced: "Vyvážený",
+      fast: "Rýchly štart",
+      memorySaver: "Šetrenie pamäte",
+      idleTimeout: "Časový limit",
       minutesShort: "min",
       advancedLocalBackend: "Pokročilé",
-      customBackendMode: "Custom režim",
-      externalOpenAi: "External OpenAI-compatible",
-      managedGguf: "Managed GGUF",
+      customLocalHint: "Spustite ľubovoľný lokálny OpenAI-kompatibilný server (Ollama, llama-server, LM Studio a pod.) a zadajte jeho adresu nižšie. Príklad: ollama serve → http://localhost:11434/v1/chat/completions",
+      customBackendMode: "Vlastný režim",
+      externalOpenAi: "Externý OpenAI-kompatibilný",
+      managedGguf: "Spravovaný GGUF",
       openaiEndpoint: "Vlastný endpoint",
       modelName: "Názov modelu",
+      placeholderLocalModel: "lokálny-model-prekladu",
+      placeholderFolderId: "ID priečinka",
       customModelPath: "Cesta ku GGUF modelu",
       llamaServerPath: "Cesta k llama-server",
       promptStyle: "Štýl promptu",
       promptTemplate: "Šablóna promptu",
       contextSize: "Veľkosť kontextu",
       chatStyle: "Chat",
-      completionStyle: "Completion",
+      completionStyle: "Dopĺňanie (Completion)",
       privacyApis: "Súkromie a API",
       interfaceLanguage: "Jazyk rozhrania",
       theme: "Téma",
@@ -1171,24 +1148,21 @@
       vocabExport: "Export slovníka",
       vocabExported: "Uložené do",
       autostart: "Spúšťať Waylate na pozadí",
-      networkApis: "Povoliť sieťových API providerov",
-      apiKeysNote: "DeepL, Google a Yandex potrebujú Váš kľúč.",
+      networkApis: "Povoliť sieťových API poskytovateľov",
+      apiKeysNote: "DeepL, Google a Yandex potrebujú vlastný kľúč.",
       apiKeysActivationNote: "Uložte kľúč a nižšie zapnite sieťový prístup — poskytovateľ sa pridá do výberu modelu.",
       localModelsGroup: "Lokálne modely",
       onlineProvidersGroup: "Online (API kľúč)",
-      deeplKey: "DeepL API key",
-      googleKey: "Google API key",
-      yandexKey: "Yandex API key",
-      yandexFolderId: "Yandex Folder ID",
-      localBearer: "Local bearer token",
+      deeplKey: "API kľúč DeepL",
+      googleKey: "API kľúč Google",
+      yandexKey: "API kľúč Yandex",
+      yandexFolderId: "ID priečinka Yandex",
+      localBearer: "Lokálny prístupový token",
       storedSecret: "Zadajte nový kľúč",
       optionalLocalServer: "Voliteľné",
-      system: "Systém",
-      config: "Konfig",
-      models: "Modely",
       localHistory: "Lokálna história",
       clear: "Vymazať",
-      historyDisabled: "História je vypnutá. Zapni ju v nastaveniach, ak chceš lokálnu SQLite históriu.",
+      historyDisabled: "História je vypnutá. Zapnite ju v nastaveniach, ak chcete lokálnu SQLite históriu.",
       noHistory: "Zatiaľ nie sú uložené žiadne preklady.",
       loading: "Načítava sa Waylate...",
       nothingToTranslate: "Nie je čo preložiť.",
@@ -1200,15 +1174,10 @@
       backendOk: "Preklad funguje.",
       translationReady: "Preklad je pripravený.",
       downloaded: "Pripravené",
-      localRuntimeUnavailable: "Lokálny prekladač neodpovedal. Waylate ho reštartoval. Skúste to prosím ešte raz.",
-      quantization: "Verzia",
+      localRuntimeUnavailable: "Lokálny prekladač neodpovedal. Waylate ho reštartoval. Skúste to ešte raz.",
       size: "Veľkosť",
       languages: "Jazyky",
-      modelManager: "Správca modelov",
-      runtime: "Runtime",
       diagnostics: "Diagnostika",
-      activeRuntime: "Aktívny runtime",
-      none: "Žiadny",
       noModelsInstalled: "Zatiaľ nie je pripravený žiadny prekladový model. Stiahnite model v nastaveniach.",
       localModelReadyHint: "Tento model je pripravený na preklad.",
       localModelMissingHint: "Tento model nie je nainštalovaný. Stiahnite ho v nastaveniach.",
@@ -1222,6 +1191,8 @@
       savedInSystem: "Uložené v systéme",
       enterNewKey: "Zadajte nový kľúč",
       clearField: "Vymazať pole",
+      deleteKey: "Odstrániť uložený kľúč",
+      deleteEntry: "Odstrániť záznam",
       partialDownload: "Stiahnuť znova",
       reinstall: "Nainštalovať znova",
       deleteModel: "Odstrániť",
@@ -1229,32 +1200,31 @@
       openConfigFolder: "Otvoriť priečinok nastavení",
       openLogsFolder: "Otvoriť priečinok logov",
       sampleTranslation: "Skúšobný preklad",
-      recentLog: "Posledný runtime log",
+      recentLog: "Posledný záznam behu",
       noRuntimeLog: "Zatiaľ nie sú žiadne logy.",
       modelRamWarning: "Tento model môže byť pre tento počítač príliš ťažký.",
       accelOnGpu: "Preklad beží na grafickej karte — pekne rýchlo.",
       accelOnCpuTitle: "Preklad beží na procesore",
       accelOnCpuBody: "Funguje to dobre, len o čosi pomalšie.",
-      accelOnCpuBodyGpu: "Máš {gpu} — preklad na nej môže byť rýchlejší.",
+      accelOnCpuBodyGpu: "Zistená karta {gpu} — preklad na nej môže byť rýchlejší.",
       accelLearnMore: "Viac info",
       accelClose: "Rozumiem",
       accelInfoTitle: "Ako zrýchliť preklad",
       accelInfoBody: "Preklad teraz vždy používa procesor. Je to spoľahlivé a funguje na každom počítači — len o čosi pomalšie.",
-      accelInfoBodyGpu: "Tvoj počítač má grafickú kartu ({gpu}). Grafické karty vedia prekladať oveľa rýchlejšie.",
-      accelInfoSoon: "Tlačidlo „Zrýchliť“ na jedno kliknutie čoskoro pribudne v aktualizácii. Všetko stiahne a zapne za teba. Zatiaľ nemusíš robiť nič — preklad funguje ďalej.",
+      accelInfoBodyGpu: "Počítač má grafickú kartu ({gpu}). Grafické karty vedia prekladať oveľa rýchlejšie.",
+      accelInfoSoon: "Tlačidlo „Zrýchliť“ na jedno kliknutie čoskoro pribudne v aktualizácii. Zatiaľ nemusíte robiť nič — preklad funguje ďalej.",
       accelInfoSize: "Je to jednorazové stiahnutie približne 4 GB (grafický runtime a rýchlejší model). Najlepšie cez Wi-Fi. Keď bude všetko pripravené, aplikácia sa sama reštartuje.",
-      accelVulkanInfoSize: "Stiahne ~31 MB Vulkan runtime. Ak ešte nemáš GGUF model, stiahne aj Hy-MT2 1.8B (~1,1 GB). Reštart nie je potrebný.",
-      accelVulkanWorking: "Nastavujem Vulkan na grafickej karte…",
+      accelVulkanInfoSize: "Stiahne ~31 MB Vulkan runtime. Ak ešte nemáte GGUF model, stiahne aj Hy-MT2 1.8B (~1,1 GB). Reštart nie je potrebný.",
+      accelVulkanWorking: "Nastavuje sa Vulkan na grafickej karte…",
       accelInfoAction: "Zrýchliť",
       accelCancel: "Možno neskôr",
-      accelWorking: "Nastavujem grafickú kartu…",
+      accelWorking: "Nastavuje sa grafická karta…",
       accelNoCancel: "Toto sťahovanie sa nedá zrušiť — počkajte, kým sa dokončí.",
       accelErrorTitle: "Nepodarilo sa zapnúť",
       accelRetry: "Skúsiť znova",
       accelDisable: "Späť na procesor",
       accelStalledTitle: "Grafická karta je zapnutá, ale preklad stále beží na procesore",
       accelStalledBody: "Grafický runtime sa nepodarilo načítať, preto sa Waylate vrátil na procesor.",
-      accelAmdNotAvailable: "Akcelerácia pre AMD zatiaľ nie je dostupná.",
       runningSummaryCpu: "Momentálne beží na: procesore",
       runningSummaryGpu: "Momentálne beží na: {gpu}",
       accelReadyRestart: "Zrýchlenie je pripravené. Reštartujte Waylate na prepnutie na GPU.",
@@ -1334,6 +1304,71 @@
     };
   });
 
+  onDestroy(() => {
+    window.clearTimeout(translateTimer);
+    window.clearTimeout(detectTimer);
+    window.clearTimeout(configSaveTimer);
+    window.clearTimeout(helpCloseTimer);
+  });
+
+  function isSelectedModelReadyForAutoTranslate() {
+    if (!config || !selectedModel) return false;
+    if (networkProviderIds.has(config.modelId)) return true;
+    if (config.modelId === "custom-local") {
+      return config.customBackendMode === "managed-gguf"
+        ? Boolean(config.customModelPath.trim())
+        : Boolean(config.openaiEndpoint.trim());
+    }
+    return specModelState(selectedModel.id) === "installed" || isModelInstalled(selectedModel.id);
+  }
+
+  async function detectLiveLanguage(text: string) {
+    if (!config || config.sourceLang !== "auto") return;
+    const trimmed = text.trim();
+    if (!trimmed) {
+      detectedSourceLang = null;
+      return;
+    }
+    const seq = ++detectSeq;
+    try {
+      const detected = await invoke<DetectedLanguage | null>("detect_language", {
+        text: trimmed,
+        modelId: config.modelId,
+      });
+      if (seq !== detectSeq || config?.sourceLang !== "auto" || sourceText.trim() !== trimmed) {
+        return;
+      }
+      detectedSourceLang = detected?.modelCode ?? null;
+    } catch {
+      // Live detection is best-effort; translate_text still runs detection.
+    }
+  }
+
+  function scheduleAutoTranslate(immediate = false) {
+    if (typeof window === "undefined") return;
+    window.clearTimeout(translateTimer);
+    window.clearTimeout(detectTimer);
+    const trimmed = sourceText.trim();
+    if (!trimmed) {
+      translateSeq++;
+      detectSeq++;
+      translatedText = "";
+      detectedSourceLang = null;
+      error = "";
+      status = "";
+      return;
+    }
+    if (config?.sourceLang === "auto") {
+      detectTimer = window.setTimeout(() => {
+        void detectLiveLanguage(sourceText);
+      }, immediate ? 0 : 120);
+    }
+    if (!isSelectedModelReadyForAutoTranslate()) return;
+    translateTimer = window.setTimeout(() => {
+      void translate();
+    }, immediate ? 60 : 450);
+  }
+
   function setUiScale(next: number) {
     uiScale = Math.min(1.8, Math.max(0.75, Math.round(next * 10) / 10));
     document.documentElement.style.setProperty("--ui-scale", String(uiScale));
@@ -1386,16 +1421,19 @@
 
   async function translate() {
     if (!config) return;
+    window.clearTimeout(translateTimer);
+    const seq = ++translateSeq;
     const requestedWord = config.dictionaryEnabled ? getSingleWord(sourceText) : null;
     const requestedSource = config.sourceLang;
     const requestedTarget = config.targetLang;
     const requestedModel = config.modelId;
+    const requestedText = sourceText;
     dictionaryTranslatedKey = "";
     error = "";
     status = "";
     probeResult = "";
-    translatedText = "";
-    if (!sourceText.trim()) {
+    if (!requestedText.trim()) {
+      translatedText = "";
       error = t("nothingToTranslate");
       return;
     }
@@ -1417,25 +1455,33 @@
         "translate_text",
         {
           request: {
-            text: sourceText,
-            sourceLang: config.sourceLang,
-            targetLang: config.targetLang,
-            modelId: config.modelId,
+            text: requestedText,
+            sourceLang: requestedSource,
+            targetLang: requestedTarget,
+            modelId: requestedModel,
           },
         },
       );
+      if (seq !== translateSeq) return;
       translatedText = response.translatedText;
       status = response.warning ?? t("translationReady");
-      detectedSourceLang = config.sourceLang === "auto" ? response.detectedSourceLang ?? null : null;
-      await refresh();
+      detectedSourceLang = requestedSource === "auto" ? response.detectedSourceLang ?? null : null;
+      if (config.historyEnabled && snapshot) {
+        try {
+          const history = await invoke<HistoryEntry[]>("get_history");
+          if (snapshot) snapshot = { ...snapshot, history };
+        } catch {
+          // Do not surface history reload failures after translation succeeded.
+        }
+      }
       if (requestedWord && config?.dictionaryEnabled && getSingleWord(sourceText) === requestedWord && config.sourceLang === requestedSource && config.targetLang === requestedTarget && config.modelId === requestedModel) {
         dictionaryTranslatedKey = `${requestedWord.toLocaleLowerCase()}|${requestedSource}|${requestedTarget}|${requestedModel}`;
         void loadDictionaryDetails(requestedWord, requestedSource === "auto" ? detectedSourceLang || "auto" : requestedSource, requestedTarget, response.translatedText);
       }
     } catch (err) {
-      error = friendlyErrorMessage(err);
+      if (seq === translateSeq) error = friendlyErrorMessage(err);
     } finally {
-      translating = false;
+      if (seq === translateSeq) translating = false;
     }
   }
 
@@ -1540,6 +1586,7 @@
     error = "";
     try {
       sourceText = await invoke<string>("read_selection_text");
+      if (sourceText.trim()) scheduleAutoTranslate(true);
     } catch (err) {
       error = String(err);
     }
@@ -1549,6 +1596,7 @@
     error = "";
     try {
       sourceText = await invoke<string>("read_clipboard_text");
+      if (sourceText.trim()) scheduleAutoTranslate(true);
     } catch (err) {
       error = String(err);
     }
@@ -1799,7 +1847,7 @@
     downloadState = {
       modelId,
       status: "starting",
-      message: "Starting download",
+      message: t("startingDownload"),
       progress: 0.02,
       downloadedBytes: 0,
     };
@@ -1919,6 +1967,16 @@
     if (snapshot) await reveal(snapshot.paths.modelsDir);
   }
 
+  function toggleSourceLanguage() {
+    targetLanguageOpen = false;
+    sourceLanguageOpen = !sourceLanguageOpen;
+  }
+
+  function toggleTargetLanguage() {
+    sourceLanguageOpen = false;
+    targetLanguageOpen = !targetLanguageOpen;
+  }
+
   async function selectLanguage(kind: "source" | "target", code: string) {
     if (!config) return;
     if (kind === "source") {
@@ -1947,28 +2005,37 @@
     }
   }
 
-  function recentLanguageOptions(includeAuto: boolean): UiLanguageOption[] {
-    return recentLangs
-      .map((code) => languages.find((l) => l.code === code))
+  function recentLanguageOptions(
+    list: UiLanguageOption[],
+    recent: string[],
+    includeAuto: boolean,
+  ): UiLanguageOption[] {
+    return recent
+      .map((code) => list.find((l) => l.code === code))
       .filter((l): l is UiLanguageOption => Boolean(l) && (includeAuto || l!.code !== "auto"));
   }
 
-  function languageLabel(code: string) {
-    return displayLanguageName(code, languages);
-  }
-
-  function languageSearchText(language: UiLanguageOption) {
-    return [language.code, language.name, ...(languageSearchAliases[language.code] ?? [])]
+  function languageSearchText(language: UiLanguageOption, lang: UiLang = uiLang) {
+    const localized = displayLanguageName(language.code, [language], lang);
+    return [language.code, language.name, localized, ...(languageSearchAliases[language.code] ?? [])]
       .join(" ")
       .toLocaleLowerCase();
   }
 
-  function filteredLanguages(query: string, includeAuto: boolean) {
+  function filteredLanguages(
+    list: UiLanguageOption[],
+    query: string,
+    includeAuto: boolean,
+    lang: UiLang = uiLang,
+  ) {
     const normalized = query.trim().toLocaleLowerCase();
-    return languages
+    const matches = list
       .filter((language) => includeAuto || language.code !== "auto")
-      .filter((language) => !normalized || languageSearchText(language).includes(normalized))
-      .slice(0, 36);
+      .filter((language) => !normalized || languageSearchText(language, lang).includes(normalized));
+    return {
+      items: matches.slice(0, 36),
+      total: matches.length,
+    };
   }
 
   function normalizedLanguages(model: TranslateModel | undefined | null): UiLanguageOption[] {
@@ -2009,10 +2076,6 @@
     return false;
   }
 
-  function isCurrentModelReady() {
-    return Boolean(selectedModel && (isModelInstalled(selectedModel.id) || hasInstalledModelFiles()));
-  }
-
   function isModelInstalled(modelId: string) {
     return modelState(modelId) === "installed";
   }
@@ -2050,26 +2113,10 @@
     if (modelProvider(selectedModel) === "custom" && config?.customBackendMode === "managed-gguf") {
       return Boolean(config.customModelPath);
     }
-    // external-openai: we can't know if a server is running, don't show as installed
     return false;
   }
 
-  function hasTokenizerReady() {
-    if (!selectedModel) return false;
-    if (!("provider" in selectedModel)) {
-      return specModelState(selectedModel.id) === "installed" || isModelInstalled(selectedModel.id);
-    }
-    if (modelProvider(selectedModel) === "custom") {
-      return hasInstalledModelFiles();
-    }
-    return false;
-  }
-
-  function needsPythonRuntime() {
-    return false;
-  }
-
-  function modelReadinessSummary() {
+  function modelReadinessSummary(_lang = uiLang, _model = selectedModel, _snap = snapshot) {
     if (!selectedModel) return t("modelNeedsDownload");
     if (modelState(selectedModel.id) === "partial") {
       return t("modelNeedsRetry");
@@ -2078,12 +2125,6 @@
       return snapshot?.runtime.selectedModelLoaded ? t("modelInstalledWarm") : t("modelInstalledCold");
     }
     return t("modelNeedsDownload");
-  }
-
-  function localCatalogModels() {
-    return builtInCatalogOrder
-      .map((id) => modelProfiles.find((model) => model.id === id) ?? fallbackCatalog.find((model) => model.id === id))
-      .filter((model): model is ModelCatalogEntry => Boolean(model));
   }
 
   // Network providers become selectable translation sources only once the user has
@@ -2100,29 +2141,38 @@
     return out;
   }
 
+  function isCustomLocalConfigured(currentConfig = config) {
+    if (!currentConfig) return false;
+    return currentConfig.customBackendMode === "managed-gguf"
+      ? Boolean(currentConfig.customModelPath.trim())
+      : Boolean(currentConfig.openaiEndpoint.trim());
+  }
+
   function availableTranslateModels(currentSnapshot = snapshot, currentConfig = config) {
     if (!currentSnapshot) return [];
     const network = enabledNetworkProviders(currentSnapshot, currentConfig);
+    const customLocal = currentSnapshot.catalog.find((m) => m.id === "custom-local");
+    const customReady = customLocal && isCustomLocalConfigured(currentConfig) ? [customLocal] : [];
 
     // Prioritize spec models from modelProfiles
-    const specModels = modelProfiles.filter(m => specModelState(m.id) === "installed");
-    if (specModels.length) return [...specModels, ...network];
+    const specModels = modelProfiles.filter((m) => specModelState(m.id) === "installed");
+    if (specModels.length) return [...specModels, ...customReady, ...network];
 
     // Fallback to legacy installed models
     const installed = new Set(currentSnapshot.installedModelIds);
     const legacyCatalog = currentSnapshot.catalog;
-    const readyLegacy = legacyCatalog.filter(m => installed.has(m.id));
-    if (readyLegacy.length) return [...readyLegacy, ...network];
+    const readyLegacy = legacyCatalog.filter((m) => installed.has(m.id) && m.id !== "custom-local");
+    if (readyLegacy.length || customReady.length) return [...readyLegacy, ...customReady, ...network];
 
     // Nothing installed locally — still expose network providers and the current selection.
     const local: TranslateModel[] = [];
     if (currentConfig) {
-      const currentSpec = modelProfiles.find(m => m.id === currentConfig.modelId);
+      const currentSpec = modelProfiles.find((m) => m.id === currentConfig.modelId);
       if (currentSpec) {
         local.push(currentSpec);
       } else {
-        const currentLegacy = legacyCatalog.find(m => m.id === currentConfig.modelId);
-        if (currentLegacy && !network.some(n => n.id === currentLegacy.id)) local.push(currentLegacy);
+        const currentLegacy = legacyCatalog.find((m) => m.id === currentConfig.modelId);
+        if (currentLegacy && !network.some((n) => n.id === currentLegacy.id)) local.push(currentLegacy);
       }
     }
     return [...local, ...network];
@@ -2182,14 +2232,6 @@
     }
   }
 
-  function help(key: keyof typeof helpTexts) {
-    return helpTexts[key][uiLang];
-  }
-
-  function t(key: keyof typeof uiTexts.en) {
-    return uiTexts[uiLang][key];
-  }
-
   function computeAccelMode(
     current = snapshot,
     currentConfig = config,
@@ -2212,8 +2254,8 @@
   }
 
   // Like t(), but substitutes the detected GPU name into a "{gpu}" placeholder.
-  function accelText(key: keyof typeof uiTexts.en): string {
-    return t(key).replace("{gpu}", accelGpuName());
+  function accelText(key: keyof typeof uiTexts.en, lang: UiLang = uiLang): string {
+    return uiTexts[lang][key].replace("{gpu}", accelGpuName());
   }
 
   // Download the GPU runtime + fp16 model. The backend used to restart the app itself, which
@@ -2246,8 +2288,11 @@
   }
 
   async function disableGpu() {
+    gpuError = "";
     try {
       await invoke("disable_gpu_acceleration");
+      await refresh();
+      status = t("settingsSaved");
     } catch (err) {
       gpuError = String(err);
     }
@@ -2320,28 +2365,28 @@
     return formatBytes(model.estimatedDownloadBytes);
   }
 
-  function modelAudienceLabel(model: ModelCatalogEntry) {
+  function modelAudienceLabel(model: ModelCatalogEntry, lang: UiLang = uiLang) {
     if (model.audience === "beginner") {
-      if (uiLang === "ru") return "Рекомендуемая";
-      if (uiLang === "sk") return "Odporucane";
+      if (lang === "ru") return "Рекомендуемая";
+      if (lang === "sk") return "Odporúčané";
       return "Recommended";
     }
     if (model.audience === "high-quality") {
-      if (uiLang === "ru") return "Качественная";
-      if (uiLang === "sk") return "Vyssia kvalita";
+      if (lang === "ru") return "Качественная";
+      if (lang === "sk") return "Vyššia kvalita";
       return "High quality";
     }
-    if (uiLang === "ru") return "Для профи";
-    if (uiLang === "sk") return "Pre pokrocilych";
+    if (lang === "ru") return "Для профи";
+    if (lang === "sk") return "Pre pokročilých";
     return "Pro";
   }
 
-  function specModelDetail(model: ModelCatalogEntry) {
-    const parts = [modelAudienceLabel(model), model.license];
+  function specModelDetail(model: ModelCatalogEntry, lang: UiLang = uiLang) {
+    const parts = [modelAudienceLabel(model, lang), model.license];
     if (model.id === "translategemma-4b-gguf") {
-      parts.push(uiLang === "ru" ? "требуется принятие лицензии Gemma" : uiLang === "sk" ? "vyžaduje prijatie licencie Gemma" : "Gemma license acceptance required");
+      parts.push(lang === "ru" ? "требуется принятие лицензии Gemma" : lang === "sk" ? "vyžaduje prijatie licencie Gemma" : "Gemma license acceptance required");
     }
-    const warning = modelRamWarning(model);
+    const warning = modelRamWarning(model, lang);
     if (warning) parts.push(warning);
     return parts.filter(Boolean).join(" · ");
   }
@@ -2355,18 +2400,85 @@
     ) {
       return t("localRuntimeUnavailable");
     }
-    if (message.includes("Could not reach local OpenAI-compatible server")) {
-      return uiLang === "ru"
-        ? "Локальный сервер не отвечает. Запустите сервер (например, llama-server или Ollama) вручную и убедитесь что адрес endpoint в настройках совпадает."
-        : "Local server is not responding. Start your server (e.g. llama-server or Ollama) and make sure the endpoint in Settings matches.";
+    if (message.includes("Could not reach local OpenAI-compatible server") || message.includes("Could not reach OpenAI-compatible server")) {
+      if (uiLang === "ru") {
+        return "Локальный сервер не отвечает. Запустите сервер (например, llama-server или Ollama) вручную и убедитесь, что адрес в настройках совпадает.";
+      }
+      if (uiLang === "sk") {
+        return "Lokálny server neodpovedá. Spustite server (napr. llama-server alebo Ollama) ručne a skontrolujte adresu v nastaveniach.";
+      }
+      return "Local server is not responding. Start your server (e.g. llama-server or Ollama) and make sure the endpoint in Settings matches.";
     }
     return message;
   }
 
-  function modelRamWarning(model: ModelCatalogEntry) {
+  function modelRamWarning(model: ModelCatalogEntry, lang: UiLang = uiLang) {
     const total = snapshot?.environment.totalMemoryBytes;
     if (!total || !model.minRamBytes || model.minRamBytes <= total) return "";
-    return t("modelRamWarning");
+    return uiTexts[lang].modelRamWarning;
+  }
+
+  const floresToBcp47: Record<string, string> = {
+    eng_Latn: "en",
+    rus_Cyrl: "ru",
+    zho_Hans: "zh-Hans",
+    zho_Hant: "zh-Hant",
+    arb_Arab: "ar",
+    deu_Latn: "de",
+    fra_Latn: "fr",
+    spa_Latn: "es",
+    por_Latn: "pt",
+    ita_Latn: "it",
+    pol_Latn: "pl",
+    nld_Latn: "nl",
+    tur_Latn: "tr",
+    jpn_Jpan: "ja",
+    kor_Hang: "ko",
+    vie_Latn: "vi",
+    tha_Thai: "th",
+    ind_Latn: "id",
+    zsm_Latn: "ms",
+    hin_Deva: "hi",
+    ben_Beng: "bn",
+    ukr_Cyrl: "uk",
+    ces_Latn: "cs",
+    slk_Latn: "sk",
+    ron_Latn: "ro",
+    hun_Latn: "hu",
+    bul_Cyrl: "bg",
+    hrv_Latn: "hr",
+    srp_Cyrl: "sr",
+    bos_Latn: "bs",
+    swe_Latn: "sv",
+    dan_Latn: "da",
+    fin_Latn: "fi",
+    nob_Latn: "nb",
+    nno_Latn: "nn",
+    ell_Grek: "el",
+    heb_Hebr: "he",
+    pes_Arab: "fa",
+    urd_Arab: "ur",
+  };
+
+  function bcp47ForCode(code: string): string {
+    if (floresToBcp47[code]) return floresToBcp47[code];
+    for (const profile of modelProfiles) {
+      const match = profile.languages.find((l) => l.nllbCode === code || l.uiCode === code);
+      if (match) return match.uiCode;
+    }
+    return code.includes("_") ? code.split("_")[0] : code;
+  }
+
+  let languageDisplayNamesCache: { lang: UiLang; formatter: Intl.DisplayNames } | null = null;
+  function getLanguageFormatter(lang: UiLang): Intl.DisplayNames | null {
+    if (typeof Intl === "undefined" || typeof Intl.DisplayNames !== "function") return null;
+    if (!languageDisplayNamesCache || languageDisplayNamesCache.lang !== lang) {
+      languageDisplayNamesCache = {
+        lang,
+        formatter: new Intl.DisplayNames([lang], { type: "language" }),
+      };
+    }
+    return languageDisplayNamesCache.formatter;
   }
 
   function displayLanguageName(
@@ -2375,8 +2487,23 @@
       ...(snapshot?.catalog.flatMap((item) => normalizedLanguages(item)) ?? []),
       ...modelProfiles.flatMap((item) => normalizedLanguages(item)),
     ],
+    lang: UiLang = uiLang,
   ) {
-    return languageList.find((language) => language.code === code)?.name ?? code;
+    if (code === "auto") return uiTexts[lang].autoDetect;
+    const fallback = languageList.find((language) => language.code === code)?.name ?? code;
+    const formatter = getLanguageFormatter(lang);
+    if (formatter) {
+      try {
+        const tag = bcp47ForCode(code);
+        const formatted = formatter.of(tag);
+        if (formatted && formatted.toLowerCase() !== tag.toLowerCase()) {
+          return formatted.charAt(0).toLocaleUpperCase(lang) + formatted.slice(1);
+        }
+      } catch {
+        // Non-BCP47 custom NLLB regional codes fall back to catalog label cleanly.
+      }
+    }
+    return fallback;
   }
 
   function historyLanguageLabel(code: string) {
@@ -2387,14 +2514,14 @@
     return hasKey ? t("savedInSystem") : "";
   }
 
-  function modelPillLabel() {
-    if (!selectedModel) return t("download");
-    if (modelState(selectedModel.id) === "partial") return t("partialDownload");
-    if (isModelInstalled(selectedModel.id) || hasInstalledModelFiles()) return t("ready");
-    return t("download");
+  function modelPillLabel(lang: UiLang = uiLang, _model = selectedModel, _statuses = modelStatuses, _snap = snapshot) {
+    if (!selectedModel) return uiTexts[lang].download;
+    if (modelState(selectedModel.id) === "partial") return uiTexts[lang].partialDownload;
+    if (isModelInstalled(selectedModel.id) || hasInstalledModelFiles()) return uiTexts[lang].ready;
+    return uiTexts[lang].download;
   }
 
-  function modelSummary(model: ModelProfile | ModelCatalogEntry) {
+  function modelSummary(model: ModelProfile | ModelCatalogEntry, lang: UiLang = uiLang) {
     const summaries: Record<string, { en: string; ru: string; sk: string }> = {
       "nllb-200-distilled-600m-onnx": {
         en: "Recommended broad-coverage local model. Downloads once and then works offline.",
@@ -2447,17 +2574,7 @@
         sk: "Pokročilý profil pre vlastný GGUF model alebo lokálny OpenAI-kompatibilný endpoint.",
       },
     };
-    return summaries[model.id]?.[uiLang] ?? model.description;
-  }
-
-  function modelDetail(model: ModelProfile | ModelCatalogEntry) {
-    if (uiLang !== "ru") return ("engineHint" in model ? model.engineHint : "");
-    const details: Record<string, string> = {
-      "nllb-200-distilled-600m-onnx": "Запускается через встроенный ONNX Runtime. Максимальная стабильность и скорость.",
-      "tencent-hy-mt2-1.8b-gguf": "Запускается через встроенный llama-server. Требует GGUF файл.",
-      "milmmt-46-1b-gguf": "Запускается через встроенный llama-server. Требует GGUF файл.",
-    };
-    return details[model.id] ?? ("engineHint" in model ? model.engineHint : "");
+    return summaries[model.id]?.[lang] ?? model.description;
   }
 
 </script>
@@ -2466,12 +2583,19 @@
   <title>Waylate</title>
 </svelte:head>
 
-<svelte:window on:keydown={(event) => { if (event.key === "Escape" && showAccelInfo) showAccelInfo = false; }} />
+<svelte:window on:keydown={(event) => {
+  if (event.key === "Escape") {
+    showAccelInfo = false;
+    sourceLanguageOpen = false;
+    targetLanguageOpen = false;
+    activeHelp = null;
+  }
+}} />
 
 <main class="shell">
   <aside class="rail">
     <button class="mark" title={t("translate")} aria-label={t("translate")} on:click={() => (tab = "translate")}>W</button>
-    <nav aria-label="Views">
+    <nav aria-label={t("viewsLabel")}>
       <button class:active={tab === "translate"} title={t("translate")} aria-label={t("translate")} on:click={() => (tab = "translate")}>
         <Languages size={14} />
       </button>
@@ -2493,7 +2617,7 @@
     {#if config && snapshot}
       {#if tab === "translate"}
         <section class="translate-view">
-          <section class="toolbar" aria-label="Translation options">
+          <section class="toolbar" aria-label={t("translationOptionsLabel")}>
             <label>
               <span class="visually-hidden">{t("model")}</span>
               {#if selectableModels.length}
@@ -2524,7 +2648,7 @@
             <label class="combo-label">
               <span class="visually-hidden">{t("from")}</span>
               <div class="combo">
-                <button type="button" class="combo-button" on:click={() => (sourceLanguageOpen = !sourceLanguageOpen)}>
+                <button type="button" class="combo-button" on:click={toggleSourceLanguage}>
                   <span>
                     {languageLabel(config.sourceLang)}{config.sourceLang === "auto" && detectedSourceLang ? ` · ${languageLabel(detectedSourceLang)}` : ""}
                   </span>
@@ -2534,20 +2658,23 @@
                   <div class="combo-menu">
                     <input bind:value={sourceLanguageQuery} placeholder={t("searchLanguage")} />
                     <div class="combo-options">
-                      {#if !sourceLanguageQuery.trim() && recentLanguageOptions(true).length}
+                      {#if !sourceLanguageQuery.trim() && recentSourceLanguages.length}
                         <span class="combo-group">{t("recentLanguages")}</span>
-                        {#each recentLanguageOptions(true) as language}
+                        {#each recentSourceLanguages as language}
                           <button type="button" class:active={language.code === config.sourceLang} on:click={() => selectLanguage("source", language.code)}>
-                            <span>{language.name}</span>
+                            <span>{languageLabel(language.code)}</span>
                           </button>
                         {/each}
                         <span class="combo-divider"></span>
                       {/if}
-                      {#each filteredLanguages(sourceLanguageQuery, true) as language}
+                      {#each sourceFilterResult.items as language}
                         <button type="button" class:active={language.code === config.sourceLang} on:click={() => selectLanguage("source", language.code)}>
-                          <span>{language.name}</span>
+                          <span>{languageLabel(language.code)}</span>
                         </button>
                       {/each}
+                      {#if sourceFilterResult.total > sourceFilterResult.items.length}
+                        <span class="combo-hint">{t("moreLanguagesHint").replace("{count}", String(sourceFilterResult.total))}</span>
+                      {/if}
                     </div>
                   </div>
                 {/if}
@@ -2558,8 +2685,8 @@
             </button>
             <label class="combo-label">
               <span class="visually-hidden">{t("to")}</span>
-              <div class="combo">
-                <button type="button" class="combo-button" on:click={() => (targetLanguageOpen = !targetLanguageOpen)}>
+              <div class="combo combo-target">
+                <button type="button" class="combo-button" on:click={toggleTargetLanguage}>
                   <span>{languageLabel(config.targetLang)}</span>
                   <ChevronDown size={14} />
                 </button>
@@ -2567,20 +2694,23 @@
                   <div class="combo-menu">
                     <input bind:value={targetLanguageQuery} placeholder={t("searchLanguage")} />
                     <div class="combo-options">
-                      {#if !targetLanguageQuery.trim() && recentLanguageOptions(false).length}
+                      {#if !targetLanguageQuery.trim() && recentTargetLanguages.length}
                         <span class="combo-group">{t("recentLanguages")}</span>
-                        {#each recentLanguageOptions(false) as language}
+                        {#each recentTargetLanguages as language}
                           <button type="button" class:active={language.code === config.targetLang} on:click={() => selectLanguage("target", language.code)}>
-                            <span>{language.name}</span>
+                            <span>{languageLabel(language.code)}</span>
                           </button>
                         {/each}
                         <span class="combo-divider"></span>
                       {/if}
-                      {#each filteredLanguages(targetLanguageQuery, false) as language}
+                      {#each targetFilterResult.items as language}
                         <button type="button" class:active={language.code === config.targetLang} on:click={() => selectLanguage("target", language.code)}>
-                          <span>{language.name}</span>
+                          <span>{languageLabel(language.code)}</span>
                         </button>
                       {/each}
+                      {#if targetFilterResult.total > targetFilterResult.items.length}
+                        <span class="combo-hint">{t("moreLanguagesHint").replace("{count}", String(targetFilterResult.total))}</span>
+                      {/if}
                     </div>
                   </div>
                 {/if}
@@ -2593,17 +2723,30 @@
             <button class="icon" title={t("unloadModel")} aria-label={t("unloadModel")} on:click={unloadModels} disabled={unloadingModels}>
               <Power size={15} />
             </button>
-            <div class="zoom-controls" aria-label="Interface zoom">
-              <button class="icon small" title="Zoom out" aria-label="Zoom out" on:click={() => setUiScale(uiScale - 0.1)}><ZoomOut size={13} /></button>
-              <button class="zoom-value" title="Reset zoom" on:click={() => setUiScale(1)}>{Math.round(uiScale * 100)}%</button>
-              <button class="icon small" title="Zoom in" aria-label="Zoom in" on:click={() => setUiScale(uiScale + 0.1)}><ZoomIn size={13} /></button>
+            <div class="zoom-controls" aria-label={t("zoomLabel")}>
+              <button class="icon small" title={t("zoomOut")} aria-label={t("zoomOut")} on:click={() => setUiScale(uiScale - 0.1)}><ZoomOut size={13} /></button>
+              <button class="zoom-value" title={t("zoomReset")} on:click={() => setUiScale(1)}>{Math.round(uiScale * 100)}%</button>
+              <button class="icon small" title={t("zoomIn")} aria-label={t("zoomIn")} on:click={() => setUiScale(uiScale + 0.1)}><ZoomIn size={13} /></button>
             </div>
             {#if error}<p class="toolbar-error error-note" role="alert">{error}</p>{/if}
           </section>
 
           <section class="translate-grid">
             <div class="pane">
-              <textarea aria-label={t("source")} bind:value={sourceText} spellcheck="false" placeholder={t("sourcePlaceholder")}></textarea>
+              <textarea
+                aria-label={t("source")}
+                bind:value={sourceText}
+                spellcheck="false"
+                placeholder={t("sourcePlaceholder")}
+                on:input={() => scheduleAutoTranslate(false)}
+                on:paste={() => scheduleAutoTranslate(true)}
+                on:keydown={(event) => {
+                  if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
+                    event.preventDefault();
+                    void translate();
+                  }
+                }}
+              ></textarea>
               <div class="pane-actions">
                 <button class="icon small" title={t("readSelection")} aria-label={t("readSelection")} on:click={pasteSelection}>
                   <Languages size={13} />
@@ -2739,7 +2882,6 @@
           <section class="translate-footer">
             {#if accelMode}
               <div class="footer-bar" class:minimal={footerCollapsed}>
-                <span class="inline-note"></span>
                 <button type="button" class="icon small footer-toggle" class:open={!footerCollapsed} title={t("footerToggle")} aria-label={t("footerToggle")} on:click={toggleFooter}>
                   <ChevronDown size={14} />
                 </button>
@@ -2773,7 +2915,7 @@
                   <Cpu size={15} />
                   <div class="accel-message">
                     <strong>{t("accelOnCpuTitle")}</strong>
-                    <span>{accelText("accelOnCpuBodyGpu")}</span>
+                    <span>{accelText("accelOnCpuBodyGpu", uiLang)}</span>
                   </div>
                   <button type="button" class="accel-cta" on:click={() => (showAccelInfo = true)}>{t("accelLearnMore")}</button>
                 </aside>
@@ -2782,7 +2924,7 @@
                   <Cpu size={15} />
                   <div class="accel-message">
                     <strong>{t("accelOnCpuTitle")}</strong>
-                    <span>{accelText("accelOnCpuBodyGpu")}</span>
+                    <span>{accelText("accelOnCpuBodyGpu", uiLang)}</span>
                   </div>
                   <button type="button" class="accel-cta" on:click={() => (showAccelInfo = true)}>{t("accelLearnMore")}</button>
                 </aside>
@@ -2824,13 +2966,13 @@
             {/if}
             <div class="group-head">
               <h2>{t("localModel")}</h2>
-              <span class="pill" class:ok={localModelReady}><CheckCircle2 size={13} /> {modelPillLabel()}</span>
+              <span class="pill" class:ok={localModelReady}><CheckCircle2 size={13} /> {modelPillLabel(uiLang)}</span>
             </div>
-            <p class="muted">{modelReadinessSummary()}</p>
+            <p class="muted">{modelReadinessSummary(uiLang)}</p>
             {#if snapshot}
               {@const device = snapshot.runtime.onnxDevice ?? snapshot.runtime.selectedDevice}
               {#if device}
-                <p class="running-on-line">{device !== "cpu" ? accelText("runningSummaryGpu") : t("runningSummaryCpu")}</p>
+                <p class="running-on-line">{device !== "cpu" ? accelText("runningSummaryGpu", uiLang) : t("runningSummaryCpu")}</p>
               {/if}
             {/if}
             <h3>{t("builtInModels")}</h3>
@@ -2842,20 +2984,20 @@
                     <strong>{model.name}</strong>
                     <span>{modelDownloadSize(model)}</span>
                   </div>
-                  <p>{modelSummary(model)}</p>
-                  <p class="detail">{specModelDetail(model)}</p>
+                  <p>{modelSummary(model, uiLang)}</p>
+                  <p class="detail">{specModelDetail(model, uiLang)}</p>
                   <dl>
                     <div><dt>{t("size")}</dt><dd>{modelDownloadSize(model)}</dd></div>
                     <div><dt>{t("languages")}</dt><dd>{model.actualLanguageCount ?? model.languages.length}</dd></div>
-                    <div><dt>{t("modelDetails")}</dt><dd>{modelAudienceLabel(model)}</dd></div>
+                    <div><dt>{t("modelDetails")}</dt><dd>{modelAudienceLabel(model, uiLang)}</dd></div>
                   </dl>
-                  {#if modelRamWarning(model)}
-                    <p class="inline-note">{modelRamWarning(model)}</p>
+                  {#if modelRamWarning(model, uiLang)}
+                    <p class="inline-note">{modelRamWarning(model, uiLang)}</p>
                   {/if}
                   {#if downloadState?.modelId === model.id && downloadState.status !== "done" && downloadState.status !== "cancelled"}
                     <div class="download-progress">
                       <div class="progress-meta">
-                        <span>{downloadState.status === "verifying" ? (uiLang === "ru" ? "Проверка" : "Verifying") : downloadState.status === "preparing" ? downloadState.message : t("downloading")}: {formatBytes(downloadState.totalBytes ? Math.min(downloadState.downloadedBytes, downloadState.totalBytes) : downloadState.downloadedBytes)}{downloadState.totalBytes ? ` / ${formatBytes(downloadState.totalBytes)}` : ""}</span>
+                        <span>{downloadState.status === "verifying" ? t("verifyingDownload") : downloadState.status === "preparing" ? downloadState.message : t("downloading")}: {formatBytes(downloadState.totalBytes ? Math.min(downloadState.downloadedBytes, downloadState.totalBytes) : downloadState.downloadedBytes)}{downloadState.totalBytes ? ` / ${formatBytes(downloadState.totalBytes)}` : ""}</span>
                         <span>{Math.round(downloadState.progress * 100)}%</span>
                       </div>
                       <progress max="1" value={downloadState.progress}></progress>
@@ -2926,22 +3068,22 @@
               <dl class="device-info">
                 {#if snapshot.runtime.onnxDevice}
                   <div>
-                    <dt>{uiLang === "ru" ? "ONNX устройство" : uiLang === "sk" ? "ONNX zariadenie" : "ONNX device"}</dt>
+                    <dt>{t("onnxDeviceLabel")}</dt>
                     <dd class:device-gpu={snapshot.runtime.onnxDevice !== "cpu"}>{snapshot.runtime.onnxDevice.toUpperCase()}</dd>
                   </div>
                 {/if}
                 {#if snapshot.runtime.selectedDevice}
                   <div>
-                    <dt>{uiLang === "ru" ? "GGUF устройство" : uiLang === "sk" ? "GGUF zariadenie" : "GGUF device"}</dt>
+                    <dt>{t("ggufDeviceLabel")}</dt>
                     <dd class:device-gpu={snapshot.runtime.selectedDevice !== "cpu"}>{snapshot.runtime.selectedDevice.toUpperCase()}</dd>
                   </div>
                 {/if}
                 {#if !snapshot.runtime.onnxDevice && !snapshot.runtime.selectedDevice}
-                  <div><dt>{uiLang === "ru" ? "Устройство" : "Device"}</dt><dd>{uiLang === "ru" ? "Модель ещё не загружена" : uiLang === "sk" ? "Model ešte nie je načítaný" : "Model not loaded yet"}</dd></div>
+                  <div><dt>{t("device")}</dt><dd>{t("modelNotLoadedYet")}</dd></div>
                 {/if}
                 {#if snapshot.runtime.gpuName}
                   <div>
-                    <dt>{uiLang === "ru" ? "Видеокарта" : uiLang === "sk" ? "Grafická karta" : "Graphics card"}</dt>
+                    <dt>{t("graphicsCardLabel")}</dt>
                     <dd>{snapshot.runtime.gpuName}</dd>
                   </div>
                 {/if}
@@ -2954,13 +3096,6 @@
             </details>
             <details>
               <summary>{t("advancedLocalBackend")}</summary>
-              {#if config.customBackendMode === "external-openai"}
-                <p class="muted custom-local-hint">
-                  {uiLang === "ru"
-                    ? "Запустите любой локальный OpenAI-совместимый сервер (Ollama, llama-server, LM Studio и др.) и укажите его адрес ниже. Пример: ollama serve → http://localhost:11434/v1/chat/completions"
-                    : "Start any local OpenAI-compatible server (Ollama, llama-server, LM Studio, etc.) and enter its address below. Example: ollama serve → http://localhost:11434/v1/chat/completions"}
-                </p>
-              {/if}
               <label>
                 <span>{t("customBackendMode")} <button type="button" class="help" on:click={(event) => toggleHelp(event, "customBackendMode")} on:mouseenter={() => showHelp("customBackendMode")} on:mouseleave={scheduleHelpClose}><CircleHelp size={13} />{#if activeHelp === "customBackendMode"}<span class="help-popover">{help("customBackendMode")}</span>{/if}</button></span>
                 <select bind:value={config.customBackendMode}>
@@ -2968,37 +3103,41 @@
                   <option value="managed-gguf">{t("managedGguf")}</option>
                 </select>
               </label>
-              <label>
-                <span>{t("openaiEndpoint")} <button type="button" class="help" on:click={(event) => toggleHelp(event, "openaiEndpoint")} on:mouseenter={() => showHelp("openaiEndpoint")} on:mouseleave={scheduleHelpClose}><CircleHelp size={13} />{#if activeHelp === "openaiEndpoint"}<span class="help-popover">{help("openaiEndpoint")}</span>{/if}</button></span>
-                <input bind:value={config.openaiEndpoint} placeholder="http://127.0.0.1:8080/v1/chat/completions" />
-              </label>
-              <label>
-                <span>{t("modelName")} <button type="button" class="help" on:click={(event) => toggleHelp(event, "openaiModel")} on:mouseenter={() => showHelp("openaiModel")} on:mouseleave={scheduleHelpClose}><CircleHelp size={13} />{#if activeHelp === "openaiModel"}<span class="help-popover">{help("openaiModel")}</span>{/if}</button></span>
-                <input bind:value={config.openaiModel} placeholder="local-translation-model" />
-              </label>
-              <label>
-                <span>{t("customModelPath")} <button type="button" class="help" on:click={(event) => toggleHelp(event, "customModelPath")} on:mouseenter={() => showHelp("customModelPath")} on:mouseleave={scheduleHelpClose}><CircleHelp size={13} />{#if activeHelp === "customModelPath"}<span class="help-popover">{help("customModelPath")}</span>{/if}</button></span>
-                <input bind:value={config.customModelPath} placeholder="/home/user/models/custom.gguf" />
-              </label>
-              <label>
-                <span>{t("llamaServerPath")} <button type="button" class="help" on:click={(event) => toggleHelp(event, "localLlamaServerPath")} on:mouseenter={() => showHelp("localLlamaServerPath")} on:mouseleave={scheduleHelpClose}><CircleHelp size={13} />{#if activeHelp === "localLlamaServerPath"}<span class="help-popover">{help("localLlamaServerPath")}</span>{/if}</button></span>
-                <input bind:value={config.localLlamaServerPath} placeholder="llama-server" />
-              </label>
-              <label>
-                <span>{t("promptStyle")} <button type="button" class="help" on:click={(event) => toggleHelp(event, "localPromptStyle")} on:mouseenter={() => showHelp("localPromptStyle")} on:mouseleave={scheduleHelpClose}><CircleHelp size={13} />{#if activeHelp === "localPromptStyle"}<span class="help-popover">{help("localPromptStyle")}</span>{/if}</button></span>
-                <select bind:value={config.localPromptStyle}>
-                  <option value="chat">{t("chatStyle")}</option>
-                  <option value="completion">{t("completionStyle")}</option>
-                </select>
-              </label>
-              <label>
-                <span>{t("contextSize")} <button type="button" class="help" on:click={(event) => toggleHelp(event, "localContextSize")} on:mouseenter={() => showHelp("localContextSize")} on:mouseleave={scheduleHelpClose}><CircleHelp size={13} />{#if activeHelp === "localContextSize"}<span class="help-popover">{help("localContextSize")}</span>{/if}</button></span>
-                <input bind:value={config.localContextSize} type="number" min="512" step="256" />
-              </label>
-              <label>
-                <span>{t("promptTemplate")} <button type="button" class="help" on:click={(event) => toggleHelp(event, "localPromptTemplate")} on:mouseenter={() => showHelp("localPromptTemplate")} on:mouseleave={scheduleHelpClose}><CircleHelp size={13} />{#if activeHelp === "localPromptTemplate"}<span class="help-popover">{help("localPromptTemplate")}</span>{/if}</button></span>
-                <textarea class="prompt-template" bind:value={config.localPromptTemplate} rows="4"></textarea>
-              </label>
+              {#if config.customBackendMode === "external-openai"}
+                <p class="muted custom-local-hint">{t("customLocalHint")}</p>
+                <label>
+                  <span>{t("openaiEndpoint")} <button type="button" class="help" on:click={(event) => toggleHelp(event, "openaiEndpoint")} on:mouseenter={() => showHelp("openaiEndpoint")} on:mouseleave={scheduleHelpClose}><CircleHelp size={13} />{#if activeHelp === "openaiEndpoint"}<span class="help-popover">{help("openaiEndpoint")}</span>{/if}</button></span>
+                  <input bind:value={config.openaiEndpoint} placeholder="http://127.0.0.1:8080/v1/chat/completions" />
+                </label>
+                <label>
+                  <span>{t("modelName")} <button type="button" class="help" on:click={(event) => toggleHelp(event, "openaiModel")} on:mouseenter={() => showHelp("openaiModel")} on:mouseleave={scheduleHelpClose}><CircleHelp size={13} />{#if activeHelp === "openaiModel"}<span class="help-popover">{help("openaiModel")}</span>{/if}</button></span>
+                  <input bind:value={config.openaiModel} placeholder={t("placeholderLocalModel")} />
+                </label>
+              {:else}
+                <label>
+                  <span>{t("customModelPath")} <button type="button" class="help" on:click={(event) => toggleHelp(event, "customModelPath")} on:mouseenter={() => showHelp("customModelPath")} on:mouseleave={scheduleHelpClose}><CircleHelp size={13} />{#if activeHelp === "customModelPath"}<span class="help-popover">{help("customModelPath")}</span>{/if}</button></span>
+                  <input bind:value={config.customModelPath} placeholder="/path/to/model.gguf" />
+                </label>
+                <label>
+                  <span>{t("llamaServerPath")} <button type="button" class="help" on:click={(event) => toggleHelp(event, "localLlamaServerPath")} on:mouseenter={() => showHelp("localLlamaServerPath")} on:mouseleave={scheduleHelpClose}><CircleHelp size={13} />{#if activeHelp === "localLlamaServerPath"}<span class="help-popover">{help("localLlamaServerPath")}</span>{/if}</button></span>
+                  <input bind:value={config.localLlamaServerPath} placeholder="llama-server" />
+                </label>
+                <label>
+                  <span>{t("promptStyle")} <button type="button" class="help" on:click={(event) => toggleHelp(event, "localPromptStyle")} on:mouseenter={() => showHelp("localPromptStyle")} on:mouseleave={scheduleHelpClose}><CircleHelp size={13} />{#if activeHelp === "localPromptStyle"}<span class="help-popover">{help("localPromptStyle")}</span>{/if}</button></span>
+                  <select bind:value={config.localPromptStyle}>
+                    <option value="chat">{t("chatStyle")}</option>
+                    <option value="completion">{t("completionStyle")}</option>
+                  </select>
+                </label>
+                <label>
+                  <span>{t("contextSize")} <button type="button" class="help" on:click={(event) => toggleHelp(event, "localContextSize")} on:mouseenter={() => showHelp("localContextSize")} on:mouseleave={scheduleHelpClose}><CircleHelp size={13} />{#if activeHelp === "localContextSize"}<span class="help-popover">{help("localContextSize")}</span>{/if}</button></span>
+                  <input bind:value={config.localContextSize} type="number" min="512" step="256" />
+                </label>
+                <label>
+                  <span>{t("promptTemplate")} <button type="button" class="help" on:click={(event) => toggleHelp(event, "localPromptTemplate")} on:mouseenter={() => showHelp("localPromptTemplate")} on:mouseleave={scheduleHelpClose}><CircleHelp size={13} />{#if activeHelp === "localPromptTemplate"}<span class="help-popover">{help("localPromptTemplate")}</span>{/if}</button></span>
+                  <textarea class="prompt-template" bind:value={config.localPromptTemplate} rows="4"></textarea>
+                </label>
+              {/if}
             </details>
           </div>
 
@@ -3107,7 +3246,7 @@
               <div class="inline">
                 <input bind:value={deeplKey} type="password" placeholder={t("storedSecret")} />
                 <button class="primary" on:click={() => saveKey("deepl", deeplKey)} disabled={!deeplKey.trim()} title={t("keySave")} aria-label={t("keySave")}><Save size={15} /></button>
-                <button on:click={() => clearKey("deepl")} title={t("clearField")} aria-label={t("clearField")}><Trash2 size={15} /></button>
+                <button on:click={() => clearKey("deepl")} title={t("deleteKey")} aria-label={t("deleteKey")}><Trash2 size={15} /></button>
               </div>
               {#if keyStateHint(snapshot.hasDeeplKey)}
                 <small class="field-hint">{keyStateHint(snapshot.hasDeeplKey)}</small>
@@ -3118,7 +3257,7 @@
               <div class="inline">
                 <input bind:value={googleKey} type="password" placeholder={t("storedSecret")} />
                 <button class="primary" on:click={() => saveKey("google", googleKey)} disabled={!googleKey.trim()} title={t("keySave")} aria-label={t("keySave")}><Save size={15} /></button>
-                <button on:click={() => clearKey("google")} title={t("clearField")} aria-label={t("clearField")}><Trash2 size={15} /></button>
+                <button on:click={() => clearKey("google")} title={t("deleteKey")} aria-label={t("deleteKey")}><Trash2 size={15} /></button>
               </div>
               {#if keyStateHint(snapshot.hasGoogleKey)}
                 <small class="field-hint">{keyStateHint(snapshot.hasGoogleKey)}</small>
@@ -3129,7 +3268,7 @@
               <div class="inline">
                 <input bind:value={yandexKey} type="password" placeholder={t("storedSecret")} />
                 <button class="primary" on:click={() => saveKey("yandex", yandexKey)} disabled={!yandexKey.trim()} title={t("keySave")} aria-label={t("keySave")}><Save size={15} /></button>
-                <button on:click={() => clearKey("yandex")} title={t("clearField")} aria-label={t("clearField")}><Trash2 size={15} /></button>
+                <button on:click={() => clearKey("yandex")} title={t("deleteKey")} aria-label={t("deleteKey")}><Trash2 size={15} /></button>
               </div>
               {#if keyStateHint(snapshot.hasYandexKey)}
                 <small class="field-hint">{keyStateHint(snapshot.hasYandexKey)}</small>
@@ -3138,8 +3277,7 @@
             <label>
               <span>{t("yandexFolderId")} <button type="button" class="help" on:click={(event) => toggleHelp(event, "yandexFolderId")} on:mouseenter={() => showHelp("yandexFolderId")} on:mouseleave={scheduleHelpClose}><CircleHelp size={13} />{#if activeHelp === "yandexFolderId"}<span class="help-popover">{help("yandexFolderId")}</span>{/if}</button></span>
               <div class="inline">
-                <input bind:value={config.yandexFolderId} placeholder="Folder ID" />
-                <button class="primary" on:click={() => persistConfig(true)} disabled={!config.yandexFolderId.trim()} title={t("keySave")} aria-label={t("keySave")}><Save size={15} /></button>
+                <input bind:value={config.yandexFolderId} placeholder={t("placeholderFolderId")} />
                 <button on:click={() => config && (config.yandexFolderId = "")} title={t("clearField")} aria-label={t("clearField")}><Trash2 size={15} /></button>
               </div>
             </label>
@@ -3148,7 +3286,7 @@
               <div class="inline">
                 <input bind:value={localKey} type="password" placeholder={t("optionalLocalServer")} />
                 <button class="primary" on:click={() => saveKey("openai-compatible", localKey)} disabled={!localKey.trim()} title={t("keySave")} aria-label={t("keySave")}><Save size={15} /></button>
-                <button on:click={() => clearKey("openai-compatible")} title={t("clearField")} aria-label={t("clearField")}><Trash2 size={15} /></button>
+                <button on:click={() => clearKey("openai-compatible")} title={t("deleteKey")} aria-label={t("deleteKey")}><Trash2 size={15} /></button>
               </div>
               {#if keyStateHint(snapshot.hasLocalKey)}
                 <small class="field-hint">{keyStateHint(snapshot.hasLocalKey)}</small>
@@ -3172,7 +3310,7 @@
             <article>
               <div class="history-item-head">
                 <small>{historyLanguageLabel(item.sourceLang)} -> {historyLanguageLabel(item.targetLang)}</small>
-                <button class="icon small" title={t("clearField")} aria-label={t("clearField")} on:click={() => deleteHistoryEntry(item.id)}>
+                <button class="icon small" title={t("deleteEntry")} aria-label={t("deleteEntry")} on:click={() => deleteHistoryEntry(item.id)}>
                   <Trash2 size={13} />
                 </button>
               </div>
@@ -3242,7 +3380,7 @@
         {#if snapshot?.runtime.gpuVendor !== "amd" && snapshot?.runtime.gpuVendor !== "intel"}<p class="accel-soon">{t("accelNoCancel")}</p>{/if}
       {:else if snapshot?.runtime.gpuVendor === "nvidia"}
         <p>{t("accelInfoBody")}</p>
-        <p>{accelText("accelInfoBodyGpu")}</p>
+        <p>{accelText("accelInfoBodyGpu", uiLang)}</p>
         <p class="accel-soon">{t("accelInfoSize")}</p>
         {#if gpuError}
           <p class="error-note"><strong>{t("accelErrorTitle")}</strong> — {gpuError}</p>
@@ -3253,7 +3391,7 @@
         </div>
       {:else if snapshot?.runtime.gpuVendor === "amd" || snapshot?.runtime.gpuVendor === "intel"}
         <p>{t("accelInfoBody")}</p>
-        <p>{accelText("accelInfoBodyGpu")}</p>
+        <p>{accelText("accelInfoBodyGpu", uiLang)}</p>
         <p class="accel-soon">{t("accelVulkanInfoSize")}</p>
         {#if gpuError}
           <p class="error-note"><strong>{t("accelErrorTitle")}</strong> — {gpuError}</p>
@@ -3278,47 +3416,55 @@
 
   :global(:root) {
     --ui-scale: 1;
-    --bg: #f5f7f4;
+    --bg: #f4f6fb;
     --surface: #ffffff;
-    --surface-soft: #edf2ef;
-    --text: #182026;
-    --muted-text: #5f6f77;
-    --border: #d6dce0;
-    --control-border: #c4cbd0;
+    --surface-soft: #eef1f8;
+    --text: #141824;
+    --muted-text: #5b647a;
+    --border: #dfe4f0;
+    --control-border: #c9d1e4;
     --button-bg: #ffffff;
-    --button-hover: #f8fbfc;
-    --primary: #256b62;
-    --primary-hover: #1e5d55;
-    --rail-active: #364852;
-    --shadow: rgba(24, 32, 38, 0.18);
-    --warn-bg: #fff7ed;
-    --warn-text: #6d4b34;
-    --warn-border: #d4b9aa;
-    --ok-bg: #effaf3;
-    --ok-text: #1f6848;
-    --ok-border: #acd7bd;
+    --button-hover: #f0f3fa;
+    --primary: #4663eb;
+    --primary-hover: #3551d8;
+    --primary-soft: rgba(70, 99, 235, 0.14);
+    --rail-active: #4663eb;
+    --shadow: rgba(15, 23, 42, 0.12);
+    --warn-bg: #fffbeb;
+    --warn-text: #b45309;
+    --warn-border: #fde68a;
+    --ok-bg: #ecfdf3;
+    --ok-text: #15803d;
+    --ok-border: #bbf7d0;
+    --err-bg: #fef2f2;
+    --err-text: #b91c1c;
+    --err-border: #fecaca;
   }
 
   :global(:root[data-theme="dark"]) {
-    --bg: #101417;
-    --surface: #171d21;
-    --surface-soft: #20282d;
-    --text: #edf2f4;
-    --muted-text: #a7b4ba;
-    --border: #34424a;
-    --control-border: #485860;
-    --button-bg: #20282d;
-    --button-hover: #273138;
-    --primary: #2f8176;
-    --primary-hover: #3a978a;
-    --rail-active: #2f8176;
-    --shadow: rgba(0, 0, 0, 0.34);
-    --warn-bg: #2b211b;
-    --warn-text: #e1b093;
-    --warn-border: #704d3d;
-    --ok-bg: #17291f;
-    --ok-text: #78d6a4;
-    --ok-border: #3d7655;
+    --bg: #0f1117;
+    --surface: #161922;
+    --surface-soft: #1e2330;
+    --text: #f0f2f8;
+    --muted-text: #949db5;
+    --border: #272d3f;
+    --control-border: #384057;
+    --button-bg: #1e2330;
+    --button-hover: #262c3d;
+    --primary: #6382ff;
+    --primary-hover: #7a95ff;
+    --primary-soft: rgba(99, 130, 255, 0.18);
+    --rail-active: #6382ff;
+    --shadow: rgba(0, 0, 0, 0.45);
+    --warn-bg: rgba(245, 158, 11, 0.14);
+    --warn-text: #fbbf24;
+    --warn-border: rgba(251, 191, 36, 0.32);
+    --ok-bg: rgba(34, 197, 94, 0.14);
+    --ok-text: #4ade80;
+    --ok-border: rgba(74, 222, 128, 0.32);
+    --err-bg: rgba(239, 68, 68, 0.14);
+    --err-text: #f87171;
+    --err-border: rgba(248, 113, 113, 0.34);
     color-scheme: dark;
   }
 
@@ -3347,19 +3493,20 @@
   button {
     min-height: 30px;
     border: 1px solid var(--control-border);
-    border-radius: 6px;
+    border-radius: 7px;
     color: var(--text);
     background: var(--button-bg);
     display: inline-flex;
     align-items: center;
     justify-content: center;
     gap: 6px;
-    padding: 0 9px;
+    padding: 0 10px;
     cursor: pointer;
+    transition: background-color 0.12s ease, border-color 0.12s ease;
   }
 
   button:hover {
-    border-color: #7591a3;
+    border-color: var(--primary);
     background: var(--button-hover);
   }
 
@@ -3384,6 +3531,7 @@
   }
 
   .primary:hover {
+    border-color: var(--primary-hover);
     background: var(--primary-hover);
   }
 
@@ -3404,8 +3552,10 @@
   .shell {
     width: calc(100vw / var(--ui-scale));
     height: calc(100vh / var(--ui-scale));
+    padding: 8px;
     display: grid;
     grid-template-columns: 44px minmax(0, 1fr);
+    gap: 8px;
     overflow: hidden;
     transform: scale(var(--ui-scale));
     transform-origin: 0 0;
@@ -3413,8 +3563,8 @@
 
   .rail {
     width: 44px;
-    margin: 8px 0 8px 8px;
-    padding: 10px 6px;
+    margin: 0;
+    padding: 8px 6px;
     display: grid;
     grid-template-rows: 32px 1fr;
     gap: 10px;
@@ -3434,7 +3584,9 @@
   .mark {
     width: 30px;
     height: 30px;
-    border-radius: 7px;
+    padding: 0;
+    border: 1px solid var(--primary);
+    border-radius: 8px;
     color: #ffffff;
     background: var(--primary);
     display: flex;
@@ -3447,9 +3599,9 @@
   .mark:hover,
   .mark:focus-visible {
     color: #ffffff;
-    border-color: #183f3a;
+    border-color: var(--primary-hover);
     background: var(--primary-hover);
-    box-shadow: 0 0 0 2px rgba(37, 107, 98, 0.18);
+    box-shadow: 0 0 0 2px var(--primary-soft);
   }
 
   nav {
@@ -3479,13 +3631,14 @@
     display: grid;
     grid-template-rows: minmax(0, 1fr);
     overflow: hidden;
-    padding: 6px 6px 6px 4px;
+    padding: 0;
   }
 
   .translate-view {
     min-height: 0;
     display: grid;
-    grid-template-rows: auto minmax(170px, 1fr) auto auto auto;
+    grid-template-rows: auto minmax(180px, 1fr) auto auto auto;
+    gap: 8px;
     overflow-x: hidden;
     overflow-y: auto;
     scrollbar-width: thin;
@@ -3493,25 +3646,25 @@
   }
 
   .toolbar {
-    min-height: 36px;
-    padding: 5px 8px 6px;
+    min-height: 40px;
+    padding: 6px 8px;
     display: flex;
     flex-wrap: wrap;
     gap: 6px;
     align-items: center;
     border: 1px solid var(--border);
-    border-radius: 8px 8px 0 0;
-    background: var(--surface-soft);
+    border-radius: 10px;
+    background: var(--surface);
   }
 
   .toolbar > label {
-    flex: 1 1 105px;
+    flex: 1 1 115px;
     min-width: 105px;
   }
 
   .toolbar > label.combo-label {
-    flex: 1.6 1 124px;
-    min-width: 124px;
+    flex: 1.4 1 130px;
+    min-width: 120px;
   }
 
   .toolbar > label select,
@@ -3547,6 +3700,7 @@
   label {
     display: grid;
     gap: 5px;
+    min-width: 0;
     color: var(--muted-text);
     font-size: 12px;
     font-weight: 600;
@@ -3556,8 +3710,10 @@
   select,
   textarea {
     width: 100%;
+    max-width: 100%;
+    min-width: 0;
     border: 1px solid var(--control-border);
-    border-radius: 6px;
+    border-radius: 7px;
     color: var(--text);
     background: var(--surface);
   }
@@ -3567,6 +3723,8 @@
     display: flex;
     align-items: center;
     gap: 6px;
+    min-width: 0;
+    flex-wrap: wrap;
   }
 
   .group-head {
@@ -3601,27 +3759,31 @@
   .help:focus-visible {
     color: var(--text);
     border-color: transparent;
-    background: transparent;
+    background: var(--surface-soft);
   }
 
   .help-popover {
     position: absolute;
     z-index: 40;
-    left: 50%;
-    bottom: calc(100% + 7px);
-    width: min(260px, 60vw);
-    padding: 8px 9px;
+    left: 0;
+    top: calc(100% + 6px);
+    width: min(250px, 55vw);
+    padding: 8px 10px;
     color: var(--text);
     background: var(--surface);
     border: 1px solid var(--border);
-    border-radius: 7px;
+    border-radius: 8px;
     box-shadow: 0 10px 28px var(--shadow);
     font-size: 12px;
     font-weight: 500;
-    line-height: 1.35;
+    line-height: 1.4;
     text-align: left;
-    transform: translateX(-50%);
     pointer-events: none;
+  }
+
+  .settings-side .help-popover {
+    left: auto;
+    right: 0;
   }
 
   .combo {
@@ -3643,18 +3805,22 @@
 
   .combo-menu {
     position: absolute;
-    z-index: 20;
+    z-index: 30;
     top: calc(100% + 4px);
     left: 0;
-    right: 0;
-    min-width: 220px;
+    width: min(260px, 70vw);
     padding: 6px;
     display: grid;
     gap: 6px;
-    border: 1px solid #b8c4ca;
-    border-radius: 8px;
+    border: 1px solid var(--control-border);
+    border-radius: 9px;
     background: var(--surface);
     box-shadow: 0 12px 30px var(--shadow);
+  }
+
+  .combo-target .combo-menu {
+    left: auto;
+    right: 0;
   }
 
   .combo-options {
@@ -3682,8 +3848,14 @@
     font-size: 10px;
     text-transform: uppercase;
     letter-spacing: 0.04em;
-    color: var(--muted);
-    padding: 2px 4px 0;
+    color: var(--muted-text);
+    padding: 2px 6px 0;
+  }
+
+  .combo-hint {
+    font-size: 11px;
+    color: var(--muted-text);
+    padding: 4px 6px 2px;
   }
 
   .combo-divider {
@@ -3694,16 +3866,16 @@
 
   input,
   select {
-    height: 30px;
-    padding: 0 8px;
+    height: 32px;
+    padding: 0 9px;
   }
 
   textarea {
     min-height: 0;
     height: 100%;
     resize: none;
-    padding: 8px;
-    line-height: 1.45;
+    padding: 8px 10px;
+    line-height: 1.5;
   }
 
   .prompt-template {
@@ -3741,10 +3913,10 @@
 
   .translate-grid {
     min-height: 0;
-    padding: 6px 0 0;
+    padding: 0;
     display: grid;
     grid-template-columns: 1fr 1fr;
-    gap: 6px;
+    gap: 8px;
     overflow: hidden;
   }
 
@@ -3752,12 +3924,29 @@
     min-width: 0;
     min-height: 0;
     display: grid;
-    grid-template-rows: minmax(0, 1fr) 26px;
-    gap: 4px;
-    padding: 4px 6px 6px;
+    grid-template-rows: minmax(0, 1fr) 28px;
+    gap: 6px;
+    padding: 6px 8px 8px;
     border: 1px solid var(--border);
-    border-radius: 8px;
+    border-radius: 10px;
     background: var(--surface);
+    transition: border-color 0.12s ease, box-shadow 0.12s ease;
+  }
+
+  .pane:focus-within {
+    border-color: var(--primary);
+    box-shadow: 0 0 0 2px var(--primary-soft);
+  }
+
+  .pane textarea {
+    border: 0;
+    border-radius: 6px;
+    padding: 6px;
+    background: transparent;
+  }
+
+  .pane textarea:focus-visible {
+    outline: none;
   }
 
   .pane-actions,
@@ -3765,18 +3954,28 @@
     display: flex;
     gap: 6px;
     align-items: center;
+    min-width: 0;
+  }
+
+  .inline input {
+    flex: 1 1 0;
+    min-width: 0;
+  }
+
+  .inline button {
+    flex: 0 0 auto;
   }
 
   .dictionary-panel {
     min-height: 0;
     max-height: min(32vh, 250px);
-    margin-top: 8px;
-    padding: 8px 10px;
+    margin-top: 0;
+    padding: 10px 12px;
     display: grid;
     grid-template-rows: auto minmax(0, 1fr) auto;
     gap: 6px;
     border: 1px solid var(--border);
-    border-radius: 8px;
+    border-radius: 10px;
     background: var(--surface);
   }
 
@@ -3865,7 +4064,7 @@
   .vocabulary-list {
     min-height: 0;
     overflow: auto;
-    padding: 12px;
+    padding: 4px;
     display: grid;
     gap: 10px;
     align-content: start;
@@ -3897,42 +4096,39 @@
   }
 
   .translate-footer {
-    padding: 8px 0 0;
+    padding: 0;
     display: grid;
-    gap: 8px;
+    gap: 6px;
   }
 
   .toolbar-error {
     flex: 1 1 100%;
     margin: 0;
-    padding: 2px 0 0;
-    font-size: 11px;
-    line-height: 1.35;
+    padding: 6px 10px;
+    border-radius: 7px;
+    font-size: 12px;
+    line-height: 1.4;
     white-space: normal;
     overflow-wrap: anywhere;
+  }
+
+  .error-note {
+    border: 1px solid var(--err-border);
+    background: var(--err-bg);
+    color: var(--err-text);
   }
 
   .footer-bar {
     display: flex;
     align-items: center;
-    justify-content: space-between;
+    justify-content: flex-end;
     gap: 8px;
     min-height: 18px;
   }
 
   .footer-bar.minimal {
-    min-height: 10px;
-    opacity: 0.45;
-  }
-
-  .footer-bar .inline-note {
-    margin: 0;
-    flex: 1;
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    font-size: 11px;
+    min-height: 12px;
+    opacity: 0.55;
   }
 
   .footer-toggle :global(svg) {
@@ -3948,7 +4144,7 @@
     align-items: center;
     gap: 10px;
     padding: 9px 12px;
-    border-radius: 8px;
+    border-radius: 10px;
     font-size: 12px;
     border: 1px solid var(--warn-border);
     background: var(--warn-bg);
@@ -3988,6 +4184,11 @@
     cursor: pointer;
   }
 
+  .accel-banner.fast .accel-cta {
+    border-color: var(--ok-border);
+    color: var(--ok-text);
+  }
+
   .accel-cta:hover {
     background: var(--button-hover);
   }
@@ -4000,7 +4201,7 @@
     align-items: center;
     justify-content: center;
     padding: 24px;
-    background: rgba(0, 0, 0, 0.45);
+    background: rgba(0, 0, 0, 0.5);
   }
 
   .accel-modal {
@@ -4078,7 +4279,7 @@
   .accel-progress-fill {
     height: 100%;
     border-radius: 999px;
-    background: var(--accent, #3b82f6);
+    background: var(--primary);
     transition: width 0.2s ease;
   }
 
@@ -4104,25 +4305,32 @@
     justify-content: flex-end;
   }
 
-  .settings-side { min-width: 0; display: grid; align-content: start; gap: 12px; }
+  .settings-side {
+    min-width: 0;
+    display: grid;
+    align-content: start;
+    gap: 12px;
+  }
 
   .settings-grid {
     min-height: 0;
-    padding: 0;
+    padding: 0 2px 4px 0;
     display: grid;
-    grid-template-columns: minmax(0, 1.5fr) minmax(220px, 380px);
+    grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
     align-items: start;
     align-content: start;
     gap: 12px;
     overflow: auto;
+    scrollbar-width: thin;
   }
 
   .group {
-    padding: 12px;
+    min-width: 0;
+    padding: 14px;
     display: grid;
     gap: 12px;
     border: 1px solid var(--border);
-    border-radius: 8px;
+    border-radius: 10px;
     background: var(--surface);
   }
 
@@ -4130,33 +4338,34 @@
     margin: 0;
     color: var(--muted-text);
     font-size: 13px;
-    line-height: 1.4;
+    line-height: 1.45;
+    overflow-wrap: anywhere;
   }
 
   .running-on-line {
-    margin: 4px 0 0;
+    margin: 2px 0 0;
     font-size: 12px;
     color: var(--muted-text);
   }
 
   .pill {
-    min-height: 21px;
-    padding: 2px 7px;
+    min-height: 22px;
+    padding: 2px 8px;
     display: inline-flex;
     align-items: center;
     gap: 5px;
     border: 1px solid var(--border);
     border-radius: 999px;
-    color: var(--text);
+    color: var(--muted-text);
     background: var(--surface-soft);
     font-size: 11px;
     font-weight: 700;
   }
 
   .pill.ok {
-    color: var(--text);
-    border-color: var(--border);
-    background: var(--surface-soft);
+    color: var(--ok-text);
+    border-color: var(--ok-border);
+    background: var(--ok-bg);
   }
 
   h3 {
@@ -4171,17 +4380,19 @@
   }
 
   .model-card {
+    min-width: 0;
     margin: 0;
-    padding: 9px;
+    padding: 10px;
     display: grid;
     gap: 7px;
     border: 1px solid var(--border);
-    border-radius: 7px;
+    border-radius: 8px;
     background: var(--surface);
   }
 
   .model-card.active {
     border-color: var(--primary);
+    box-shadow: 0 0 0 1px var(--primary-soft);
   }
 
   .model-card-head,
@@ -4201,13 +4412,14 @@
   .model-card-head span {
     color: var(--muted-text);
     font-size: 11px;
+    flex-shrink: 0;
   }
 
   .model-card p {
     margin: 0;
     color: var(--muted-text);
     font-size: 12px;
-    line-height: 1.35;
+    line-height: 1.4;
   }
 
   .model-card .detail {
@@ -4251,11 +4463,12 @@
 
   .model-card-actions {
     display: flex;
+    flex-wrap: wrap;
     gap: 8px;
   }
 
   .model-card-actions button {
-    flex: 1;
+    flex: 1 1 110px;
   }
 
   .progress-meta {
@@ -4299,7 +4512,7 @@
   }
 
   details[open] label {
-    margin-top: 10px;
+    margin-top: 8px;
   }
 
   h2 {
@@ -4309,10 +4522,10 @@
   }
 
   .check {
-    grid-template-columns: 18px 1fr;
+    grid-template-columns: 18px minmax(0, 1fr);
     align-items: center;
     color: var(--text);
-    font-size: 14px;
+    font-size: 13px;
     font-weight: 500;
   }
 
@@ -4338,9 +4551,10 @@
     padding: 10px 12px;
     display: grid;
     gap: 6px;
-    border: 1px solid var(--border);
+    border: 1px solid var(--ok-border);
     border-radius: 8px;
-    background: var(--surface);
+    background: var(--ok-bg);
+    color: var(--ok-text);
   }
 
   .probe-result strong,
@@ -4352,25 +4566,27 @@
     margin: 0;
     padding: 8px 10px;
     border: 1px solid var(--border);
-    border-radius: 7px;
+    border-radius: 8px;
     color: var(--text);
     background: var(--surface-soft);
     font-size: 12px;
+    overflow-wrap: anywhere;
   }
 
   .inline-note.error-note {
-    border-color: var(--border);
-    color: var(--text);
-    background: var(--surface-soft);
+    border-color: var(--err-border);
+    color: var(--err-text);
+    background: var(--err-bg);
   }
 
   .history-list {
     min-height: 0;
-    padding: 12px;
+    padding: 4px;
     display: grid;
-    gap: 12px;
+    gap: 10px;
     align-content: start;
     overflow: auto;
+    scrollbar-width: thin;
   }
 
   .history-head {
@@ -4391,7 +4607,7 @@
     display: grid;
     gap: 6px;
     border: 1px solid var(--border);
-    border-radius: 8px;
+    border-radius: 10px;
     background: var(--surface);
   }
 
@@ -4399,6 +4615,7 @@
   article strong {
     margin: 0;
     white-space: pre-wrap;
+    overflow-wrap: anywhere;
   }
 
   article small {
@@ -4427,9 +4644,9 @@
   }
 
   .device-info div {
-    padding: 5px 8px;
+    padding: 6px 8px;
     border: 1px solid var(--border);
-    border-radius: 6px;
+    border-radius: 7px;
     min-width: 120px;
   }
 
@@ -4463,29 +4680,33 @@
     }
 
     .shell {
-      grid-template-rows: 40px minmax(0, 1fr);
+      grid-template-rows: auto minmax(0, 1fr);
     }
 
     .rail {
+      width: 100%;
+      height: auto;
       grid-template-columns: 32px 1fr;
       grid-template-rows: 1fr;
-      margin: 8px;
-      border-bottom: 1px solid var(--border);
+      padding: 6px 8px;
     }
 
     nav {
       display: flex;
+      justify-content: flex-start;
     }
 
     textarea {
       min-height: 140px;
     }
   }
+
   .ai-panel {
     display: block;
     max-height: min(38vh, 320px);
     overflow: auto;
   }
+
   .ai-panel > summary {
     display: flex;
     justify-content: space-between;
@@ -4493,6 +4714,7 @@
     cursor: pointer;
     align-items: center;
   }
+
   .ai-panel > summary .muted {
     min-width: 0;
     max-width: 72%;
@@ -4500,25 +4722,51 @@
     white-space: nowrap;
     text-overflow: ellipsis;
   }
+
   .ai-panel .ai-model-row {
     display: flex;
     align-items: end;
     gap: 8px;
     margin-top: 8px;
   }
-  .ai-panel .ai-model-row label { display: grid; flex: 1; min-width: 0; gap: 3px; font-size: 11px; }
-  .ai-panel .ai-model-row select { width: 100%; min-width: 0; text-overflow: ellipsis; }
-  .ai-panel .ai-model-row button { flex-shrink: 0; max-width: 42%; }
-  .ai-panel .ai-selected-model { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  .ai-panel .ai-model-row label {
+    display: grid;
+    flex: 1;
+    min-width: 0;
+    gap: 3px;
+    font-size: 11px;
+  }
+
+  .ai-panel .ai-model-row select {
+    width: 100%;
+    min-width: 0;
+    text-overflow: ellipsis;
+  }
+
+  .ai-panel .ai-model-row button {
+    flex-shrink: 0;
+    max-width: 42%;
+  }
+
+  .ai-panel .ai-selected-model {
+    display: block;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
   .ai-panel .ai-composer {
     margin-top: 12px;
     padding-top: 10px;
     border-top: 1px solid var(--border);
   }
+
   .ai-panel .ai-question-label {
     display: block;
     margin: 0;
   }
+
   .ai-panel .ai-composer-bottom {
     display: flex;
     flex-wrap: wrap;
@@ -4527,12 +4775,17 @@
     gap: 8px;
     margin-top: 7px;
   }
+
   .ai-panel .ai-composer-bottom .muted {
     flex: 1 1 180px;
     min-width: 0;
     margin: 0;
   }
-  .ai-panel .ai-composer-bottom button { flex: 0 0 auto; }
+
+  .ai-panel .ai-composer-bottom button {
+    flex: 0 0 auto;
+  }
+
   .ai-panel textarea {
     box-sizing: border-box;
     width: 100%;
@@ -4540,10 +4793,12 @@
     height: auto;
     resize: vertical;
   }
+
   .ai-panel .muted {
     font-size: 11px;
     margin: 7px 0;
   }
+
   .ai-panel .ai-answer {
     margin-top: 12px;
     border-top: 1px solid var(--border);
@@ -4552,26 +4807,63 @@
     white-space: pre-wrap;
     font-size: 13px;
   }
-  .ai-panel .ai-answer p { margin: 6px 0 0; }
+
+  .ai-panel .ai-answer p {
+    margin: 6px 0 0;
+  }
+
   .ai-panel .ai-user-question {
     font-weight: 600;
     font-size: 12px;
     padding: 6px 8px;
-    border-left: 2px solid var(--border);
+    border-left: 2px solid var(--primary);
     white-space: pre-wrap;
   }
+
   .ai-panel .ai-question-label > span {
     display: block;
     font-size: 11px;
     margin-bottom: 5px;
   }
-  .ai-settings { min-width: 0; }
+
+  .ai-settings {
+    min-width: 0;
+  }
+
   .ai-settings input,
-  .ai-settings textarea { min-width: 0; max-width: 100%; box-sizing: border-box; }
-  .ai-settings .toggle-row { display: flex; align-items: center; gap: 8px; }
-  .ai-settings .toggle-row input { width: auto; }
-  .ai-settings .ai-model-picker { width: 100%; max-width: 100%; text-overflow: ellipsis; }
-  .ai-panel .ai-reasoning { margin-top: 9px; font-size: 12px; }
-  .ai-panel .ai-reasoning summary { cursor: pointer; }
-  .ai-panel .ai-reasoning p { white-space: pre-wrap; overflow-wrap: anywhere; }
+  .ai-settings textarea {
+    min-width: 0;
+    max-width: 100%;
+    box-sizing: border-box;
+  }
+
+  .ai-settings .toggle-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .ai-settings .toggle-row input {
+    width: auto;
+  }
+
+  .ai-settings .ai-model-picker {
+    width: 100%;
+    max-width: 100%;
+    text-overflow: ellipsis;
+  }
+
+  .ai-panel .ai-reasoning {
+    margin-top: 9px;
+    font-size: 12px;
+  }
+
+  .ai-panel .ai-reasoning summary {
+    cursor: pointer;
+  }
+
+  .ai-panel .ai-reasoning p {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
 </style>

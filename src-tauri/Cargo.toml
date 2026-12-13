@@ -1,6 +1,6 @@
 [package]
 name = "waylate"
-version = "0.1.11"
+version = "0.1.12"
 description = "Wayland translator and language-learning companion with optional AI"
 authors = ["jar"]
 edition = "2021"
@@ -39,6 +39,7 @@ sha2 = "0.10"
 libc = "0.2"
 flate2 = "1"
 tar = "0.4"
+whatlang = "0.18"
 
 [dev-dependencies]
 # In-memory keyring store so secrets tests don't touch the real Secret Service / KWallet.

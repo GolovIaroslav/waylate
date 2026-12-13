@@ -135,16 +135,19 @@ pub fn translate_with_progress(
     source_lang: &str,
     target_lang: &str,
     on_progress: &mut dyn FnMut(&str) -> Result<(), String>,
-) -> Result<String, String> {
+) -> Result<(String, Option<String>), String> {
     if entry.engine != EngineKind::OnnxEncoderDecoder {
         return Err("Model is not backed by the ONNX engine.".into());
     }
-    if source_lang == "auto" {
-        return Err(
-            "Choose the source language for local ONNX translation. Auto-detect is not available yet."
-                .into(),
-        );
-    }
+    let (resolved_source, detected_source_lang) = if source_lang == "auto" {
+        let detected = crate::lang_detect::detect_for_model(text, &entry.id).ok_or_else(|| {
+            "Could not detect source language (text has no letters). Please choose a source language."
+                .to_string()
+        })?;
+        (detected.model_code.clone(), Some(detected.model_code))
+    } else {
+        (source_lang.to_string(), None)
+    };
 
     let model_dir = paths.models_dir.join(&entry.id);
     if !model_dir.is_dir() {
@@ -166,7 +169,8 @@ pub fn translate_with_progress(
             .clone()
     };
     let mut model = model.lock().map_err(|_| "ONNX model is poisoned")?;
-    model.translate(text, source_lang, target_lang, on_progress)
+    let translated = model.translate(text, &resolved_source, target_lang, on_progress)?;
+    Ok((translated, detected_source_lang))
 }
 
 // ---------------------------------------------------------------------------
@@ -744,7 +748,7 @@ fn load_session_cuda(path: &Path, intra: usize) -> Result<Session, ort::Error> {
 
 fn load_session_rocm(path: &Path, intra: usize) -> Result<Session, ort::Error> {
     Session::builder()?
-        .with_execution_providers([ROCmExecutionProvider::default().build()])?
+        .with_execution_providers([ROCmExecutionProvider::default().build().error_on_failure()])?
         .with_optimization_level(GraphOptimizationLevel::All)?
         .with_intra_threads(intra)?
         .with_inter_threads(1)?

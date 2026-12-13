@@ -7,6 +7,7 @@ mod dictionary;
 mod engines;
 mod gpu_runtime;
 mod history;
+mod lang_detect;
 mod models;
 mod runtime;
 mod secrets;
@@ -140,12 +141,17 @@ struct HfFile {
 #[tauri::command]
 fn get_snapshot(state: State<'_, AppState>) -> Result<AppSnapshot, String> {
     let config = config::load(&state.paths)?;
-    let mut catalog = models::catalog();
-    // For snapshot purposes, we bridge spec catalog models into the legacy ModelProfile list
-    // so the existing UI components can still render basic info.
-    for spec in models::model_catalog() {
-        if !catalog.iter().any(|p| p.id == spec.id) {
-            catalog.push(spec.into());
+    // Spec catalog entries take priority over legacy entries with the same ID so
+    // downloadable GGUF models (e.g. TranslateGemma) keep their real metadata.
+    // Non-downloadable stub entries (files empty & downloadable == false) are excluded.
+    let mut catalog: Vec<ModelProfile> = models::model_catalog()
+        .into_iter()
+        .filter(|spec| spec.downloadable || !spec.files.is_empty())
+        .map(Into::into)
+        .collect();
+    for legacy in models::catalog() {
+        if !catalog.iter().any(|p| p.id == legacy.id) {
+            catalog.push(legacy);
         }
     }
     let model_states = collect_model_states(&state.paths, &config, &catalog);
@@ -184,6 +190,14 @@ fn get_snapshot(state: State<'_, AppState>) -> Result<AppSnapshot, String> {
 #[tauri::command]
 fn list_model_profiles() -> Vec<ModelCatalogEntry> {
     models::model_catalog()
+        .into_iter()
+        .filter(|spec| spec.downloadable || !spec.files.is_empty())
+        .collect()
+}
+
+#[tauri::command]
+fn detect_language(text: String, model_id: String) -> Option<lang_detect::DetectedLanguage> {
+    lang_detect::detect_for_model(&text, &model_id)
 }
 
 #[tauri::command]
@@ -658,6 +672,10 @@ async fn enable_vulkan_acceleration(
         let is_onnx = config.model_id.ends_with("-onnx");
         if is_onnx {
             config.model_id = gguf_id.into();
+            if config.source_lang != "auto" {
+                config.source_lang = lang_detect::model_code_to_ui_code(&config.source_lang);
+            }
+            config.target_lang = lang_detect::model_code_to_ui_code(&config.target_lang);
         }
         config::save(&paths, &config)?;
 
@@ -2047,6 +2065,7 @@ pub fn run() {
             get_model_status,
             save_config,
             translate_text,
+            detect_language,
             assistant_models,
             assistant_ask,
             read_selection_text,

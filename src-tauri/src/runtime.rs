@@ -176,6 +176,27 @@ impl RuntimeManager {
         if config.local_model_policy != "fast" {
             return;
         }
+        if let Some(entry) = crate::models::model_catalog().into_iter().find(|entry| {
+            entry.id == config.model_id && entry.engine == crate::models::EngineKind::ManagedLlamaCpp
+        }) {
+            let dir = paths.models_dir.join(&entry.id);
+            let model_path = entry
+                .files
+                .iter()
+                .map(|f| dir.join(&f.destination))
+                .find(|p| p.is_file())
+                .map(|p| p.display().to_string());
+            if let Some(model_path) = model_path {
+                let _ = self.ensure_llama_server_with_model(
+                    paths,
+                    config,
+                    &config.model_id,
+                    &model_path,
+                    config.local_context_size,
+                );
+            }
+            return;
+        }
         if let Some(profile) = crate::models::catalog().into_iter().find(|profile| {
             profile.id == config.model_id
                 && profile.id != "custom-local"
@@ -673,6 +694,13 @@ pub fn translate_via_spec_llama(
 /// Translate a spec catalog GGUF model with a caller-supplied chat-completions body.
 /// Used by models (TranslateGemma) whose chat template needs a structured content object
 /// rather than a flat prompt string. Non-streaming: the full response is returned at once.
+fn llama_http_client() -> Result<Client, String> {
+    Client::builder()
+        .timeout(Duration::from_secs(120))
+        .build()
+        .map_err(|err| format!("Could not initialize HTTP client: {err}"))
+}
+
 pub fn translate_via_spec_llama_chat(
     manager: &RuntimeManager,
     paths: &AppPaths,
@@ -689,7 +717,7 @@ pub fn translate_via_spec_llama_chat(
         model_path,
         context_size,
     )?;
-    let value: Value = Client::new()
+    let value: Value = llama_http_client()?
         .post(format!("{}/v1/chat/completions", endpoint.endpoint))
         .json(&body)
         .send()
@@ -713,7 +741,7 @@ fn stream_completion(
     prompt: &str,
     on_progress: &mut dyn FnMut(&str) -> Result<(), String>,
 ) -> Result<String, String> {
-    let response = Client::new()
+    let response = llama_http_client()?
         .post(format!("{base_endpoint}/completion"))
         .json(&json!({
             "prompt": prompt,
@@ -750,7 +778,7 @@ fn stream_chat_completion(
     prompt: &str,
     on_progress: &mut dyn FnMut(&str) -> Result<(), String>,
 ) -> Result<String, String> {
-    let response = Client::new()
+    let response = llama_http_client()?
         .post(format!("{base_endpoint}/v1/chat/completions"))
         .json(&json!({
             "model": "managed-local-gguf",

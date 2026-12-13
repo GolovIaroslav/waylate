@@ -12,6 +12,8 @@ vite.config.ts.timestamp-*
 
 # Local-only working notes / AI session files — never commit
 CLAUDE.md
+MEMORY.md
 NEXT_SESSION.md
+implementation-notes.md
 .claude/
 docs/fix-sessions.md

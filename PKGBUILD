@@ -1,6 +1,6 @@
 # Maintainer: jar
 pkgname=waylate
-pkgver=0.1.11
+pkgver=0.1.12
 pkgrel=1
 pkgdesc="Compact Wayland translator and language-learning companion with optional AI"
 arch=("x86_64")
@@ -38,7 +38,6 @@ package() {
   cd "$srcdir/.."
 
   install -Dm755 "src-tauri/target/release/waylate" "$pkgdir/usr/bin/waylate"
-  install -Dm755 "scripts/waylate-ct2-translate" "$pkgdir/usr/bin/waylate-ct2-translate"
 
   install -Dm644 "packaging/dev.jar.waylate.desktop" \
     "$pkgdir/usr/share/applications/dev.jar.waylate.desktop"

@@ -360,6 +360,9 @@ pub fn ocr(config: &AppConfig, paths: &AppPaths, png: &[u8]) -> Result<String, S
         "opencode" => ai_cli::opencode_ask(paths, &config.assistant_model, OCR_PROMPT, Some(png), timeout)?,
         "agy" => return Err("Screenshots are not sent to Antigravity (frequent one-shot calls look like proxy use). Switch Ask AI to OpenCode or an API key.".into()),
         _ => {
+            if config.assistant_model.trim().is_empty() {
+                return Err("Set a model ID in Settings → Ask AI before running screenshot OCR.".into());
+            }
             use base64::Engine;
             let image = format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(png));
             let body = json!({"model":config.assistant_model,"stream":false,"temperature":0,"messages":[

@@ -667,7 +667,7 @@ fn broad_network_languages() -> Vec<Language> {
     .collect()
 }
 
-fn language_codes() -> Vec<LanguageCode> {
+pub(crate) fn language_codes() -> Vec<LanguageCode> {
     // Full NLLB-200 language list with correct tokenizer codes
     [
         ("auto",   "Auto detect",           None,             None),

@@ -5,7 +5,7 @@
 //! is the backing logic for the opt-in "Accelerate" button. It is heavy (~2.5 GB) and
 //! Arch/Linux-specific by design (Waylate targets Arch/KDE).
 //!
-//! Sources (all proven on an RTX 3060, see NEXT_SESSION.md phase C):
+//! Sources:
 //! - Arch [extra] packages (`.pkg.tar.zst`): onnxruntime-cuda + its transitive deps. Their
 //!   SONAMEs drift, so versions are resolved live and grabbed all at once for consistency.
 //! - NVIDIA CUDA redist (`.tar.xz`): cudart/cublas/cufft, resolved from a pinned index JSON.

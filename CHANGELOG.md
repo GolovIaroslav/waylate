@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.12 (2026-12-13)
+
+- **Offline language detection:** added built-in `whatlang` + script/diacritic detection so **Auto detect** works across all local ONNX, GGUF, and OpenAI-compatible models, and updates live as you type or paste.
+- **Instant auto-translate:** typing, pasting, or grabbing text via selection/clipboard automatically triggers translation (with `Ctrl+Enter` for immediate run).
+- **UI & theme overhaul:** refreshed Light and Dark color palettes with semantic status badges, fixed sidebar rail overlap, eliminated Settings right-column clipping at `920×620` and `1040×720`, unified pane borders, and made language dropdowns mutually exclusive and right-aligned.
+- **EN / RU / SK localization polish:** made UI language switching update all controls and language names immediately, fixed mixed-language labels, and fixed the window title.
+- **Backend & API hardening:** added HTTP timeouts, automatic DeepL Free (`:fx`) vs Pro endpoint selection, stripped Google API keys from error messages, fixed strict loopback checks for custom endpoints, prevented catalog shadowing of downloadable GGUF models, and added mock-HTTP backend tests.
+- **Public repo hygiene:** removed internal agent notes (`MEMORY.md`, `docs/github.md`) from git tracking and cleaned `PKGBUILD`.
+
 ## 0.1.11 (2026-12-09)
 
 - Ask AI gets a **Provider** choice: OpenCode (default, free models such as `opencode/deepseek-v4.1-flash-free`), the official Antigravity CLI (`agy -p`, explanations only), or an OpenAI-compatible API key (Google AI Studio, OpenRouter, Ollama…).
