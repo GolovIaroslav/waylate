@@ -51,7 +51,7 @@ jobs:
           (cd dist && sha256sum "Waylate-${VERSION}-x86_64.AppImage" > "Waylate-${VERSION}-x86_64.AppImage.sha256")
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: waylate-appimage
           path: |
