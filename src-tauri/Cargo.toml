@@ -35,7 +35,7 @@ ort = { version = "2.0.0-rc.12", default-features = false, features = ["std", "n
 half = "2"
 base64 = "0.22"
 tokenizers = { version = "0.22", default-features = false, features = ["onig"] }
-sha2 = "0.10"
+sha2 = "0.11"
 libc = "0.2"
 flate2 = "1"
 tar = "0.4"
